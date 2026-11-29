@@ -129,6 +129,22 @@ async def test_interroge_quand_aucune_compo():
     assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT) is True
 
 
+async def test_sans_compo_une_requete_toutes_les_3_h():
+    """Tous championnats suivis : un match sans compo ne doit pas couter une
+    requete toutes les 5 min pendant 3 jours."""
+    ko = MAINTENANT + timedelta(hours=40)
+    il_y_a_1h = MAINTENANT - timedelta(hours=1)
+    il_y_a_3h = MAINTENANT - timedelta(hours=3)
+    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_1h) is False
+    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_3h) is True
+
+
+async def test_sans_compo_veille_serree_avant_le_coup_d_envoi():
+    ko = MAINTENANT + timedelta(minutes=60)
+    il_y_a_5min = MAINTENANT - timedelta(minutes=5)
+    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_5min) is True
+
+
 async def test_n_interroge_plus_une_fois_l_officielle_connue():
     """Elle ne changera plus : inutile d'y revenir."""
     ko = MAINTENANT + timedelta(minutes=30)

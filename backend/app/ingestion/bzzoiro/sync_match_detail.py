@@ -48,6 +48,14 @@ LEAGUES_FICHE_MATCH: list[int] = [
 # points de controle, puis une veille serree quand l'officielle va paraitre.
 CONTROLES_INTERMEDIAIRES = (timedelta(hours=24), timedelta(hours=6))
 VEILLE_SERREE = timedelta(minutes=90)
+# Match encore sans aucune compo chez Bzzoiro : une requete toutes les 3 h
+# (hors veille serree) au lieu d'une toutes les 5 min. Depuis l'ouverture a
+# tous les championnats du calendrier (~60 matchs/jour), 5 min vaudraient
+# 288 requetes par match et par jour sur un quota de 7 500.
+PAS_SANS_COMPO = timedelta(hours=3)
+# Derniere requete restee sans compo, par match (memoire du worker : un
+# redemarrage coute au pire une requete de plus par match).
+_DERNIERE_SANS_COMPO: dict[int, datetime] = {}
 
 
 def sans_donnees():
@@ -169,6 +177,7 @@ async def doit_interroger(
     fixture_id: int,
     coup_envoi: datetime | None,
     maintenant: datetime,
+    derniere_sans_compo: datetime | None = None,
 ) -> bool:
     """Faut-il interroger l'API pour ce match, maintenant ?
 
@@ -190,7 +199,9 @@ async def doit_interroger(
     if any(t == "official" for t, _ in lignes):
         return False
     if not lignes:
-        return True
+        if coup_envoi is None or coup_envoi - maintenant <= VEILLE_SERREE:
+            return True
+        return derniere_sans_compo is None or maintenant - derniere_sans_compo >= PAS_SANS_COMPO
     if coup_envoi is None:
         # Sans coup d'envoi connu, mieux vaut une requete de trop qu'une compo
         # manquee.
@@ -322,34 +333,44 @@ async def sync_avant_match(
     from app.models.fixtures import Fixture
 
     maintenant = datetime.now(UTC)
-    evenements = (await session.execute(
-        select(BzzEvent).where(
-            BzzEvent.league_api_id.in_(LEAGUES_FICHE_MATCH),
+    # TOUS les matchs du calendrier (pas seulement les cinq grands) : Bzzoiro
+    # publie probable puis officielle, avec identifiants, jusqu'en Parva Liga
+    # ou en Ligue des champions CAF (sonde du 29/11 sur 12 championnats).
+    # Le lien se fait par external_id, pas par une cle etrangere : convention
+    # deja utilisee par sync_bzzoiro_lineups.
+    paires = (await session.execute(
+        select(BzzEvent, Fixture)
+        .join(Fixture, Fixture.external_id == func.concat("bzz_", BzzEvent.api_id))
+        .where(
             BzzEvent.event_date > maintenant,
             BzzEvent.event_date <= maintenant + timedelta(hours=heures),
         )
-    )).scalars().all()
+    )).all()
 
     interroges = ecrites = 0
-    for ev in evenements:
-        # Le lien se fait par external_id, pas par une cle etrangere :
-        # convention deja utilisee par sync_bzzoiro_lineups.
-        fixture = (await session.execute(
-            select(Fixture).where(Fixture.external_id == f"bzz_{ev.api_id}")
-        )).scalar_one_or_none()
-        if fixture is None:
-            continue
-
-        if not await doit_interroger(session, fixture.id, ev.event_date, maintenant):
+    for ev, fixture in paires:
+        if not await doit_interroger(
+            session, fixture.id, ev.event_date, maintenant,
+            _DERNIERE_SANS_COMPO.get(fixture.id),
+        ):
             continue
 
         interroges += 1
         brut = await fetch_lineups(client, ev.api_id)
-        ecrites += await ecrire_compos(
+        n = await ecrire_compos(
             session, fixture.id,
             {"home": fixture.home_team, "away": fixture.away_team},
             brut,
         )
+        ecrites += n
+        if n:
+            _DERNIERE_SANS_COMPO.pop(fixture.id, None)
+        else:
+            _DERNIERE_SANS_COMPO[fixture.id] = maintenant
+    # Oubli des matchs passes.
+    for fid, quand in list(_DERNIERE_SANS_COMPO.items()):
+        if maintenant - quand > timedelta(days=4):
+            del _DERNIERE_SANS_COMPO[fid]
 
     logger.info(
         "Compos avant match : %d matchs interroges, %d compos ecrites",
