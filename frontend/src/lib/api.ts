@@ -62,7 +62,7 @@ export interface Recommendation extends MatchBadges {
   player_id?: number | null
   team: string
   market_type: 'goalscorer' | 'assist'
-  bet_type?: 'goal' | 'assist'
+  bet_type?: string | null  // 'goalscorer' | 'assist' (recos joueurs), 'goal' (1X2)
   supersub_market_type?: 'standard' | 'supersub'
   fair_odds: number
   best_bookmaker: string

@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -87,10 +87,12 @@ async def run_backtest(
         .order_by(Recommendation.generated_utc.asc())
     )
 
-    if config.markets == "goalscorer":
-        stmt = stmt.where(Recommendation.market_type == "goalscorer")
-    elif config.markets == "assist":
-        stmt = stmt.where(Recommendation.market_type == "assist")
+    # Recos joueurs stockees en standard / supersub : le pari est dans bet_type.
+    if config.markets in ("goalscorer", "assist"):
+        stmt = stmt.where(or_(
+            Recommendation.market_type == config.markets,
+            Recommendation.bet_type == config.markets,
+        ))
 
     result = await db.execute(stmt)
     recs = result.scalars().all()

@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api._badges import MatchBadges, badge_fields_for_fixtures
@@ -97,6 +97,18 @@ class MarketType(StrEnum):
     H2H = "h2h"
     STANDARD = "standard"
     SUPERSUB = "supersub"
+
+
+def _filtre_marche(market_type: MarketType):
+    """Buteur / Passeur : les recos joueurs sont stockees en market_type
+    standard / supersub (avec ou sans remplacant), le pari lui-meme est dans
+    bet_type. Filtrer sur market_type seul ne trouvait plus aucun buteur."""
+    if market_type in (MarketType.GOALSCORER, MarketType.ASSIST):
+        return or_(
+            RecommendationModel.market_type == market_type.value,
+            RecommendationModel.bet_type == market_type.value,
+        )
+    return RecommendationModel.market_type == market_type.value
 
 
 class Classification(StrEnum):
@@ -188,7 +200,7 @@ async def get_recommendations(
         if kickoff_clause is not None:
             filters.append(kickoff_clause)
         if market_type:
-            filters.append(RecommendationModel.market_type == market_type.value)
+            filters.append(_filtre_marche(market_type))
         clause = competition_clause(
             FixtureModel.league, FixtureModel.competition_api_id, league, competition_api_id
         )
