@@ -232,7 +232,7 @@ async def _starter_ids_for_lineup(
     lineup = await session.get(TeamLineup, lineup_id)
     if lineup is None:
         return None
-    if lineup.lineup_type in MANUAL_TYPES:
+    if lineup.lineup_type in MANUAL_TYPES or lineup.lineup_type in ("official", "bzzoiro"):
         res = await session.execute(
             select(TeamLineupPlayer).where(TeamLineupPlayer.lineup_id == lineup_id)
         )
@@ -240,14 +240,16 @@ async def _starter_ids_for_lineup(
             p for p in res.scalars().all() if p.is_starter and p.position != "GK"
         ]
         ids = [p.player_api_id for p in starters if p.player_api_id is not None]
-        if len(ids) < len(starters):
-            logger.warning(
-                "compo %s %s : %d titulaire(s) sans identifiant",
-                lineup.lineup_type, lineup.team, len(starters) - len(ids),
-            )
-        return ids or None
-    if lineup.lineup_type not in ("official", "bzzoiro"):
-        return None
+        if lineup.lineup_type in MANUAL_TYPES:
+            if len(ids) < len(starters):
+                logger.warning(
+                    "compo %s %s : %d titulaire(s) sans identifiant",
+                    lineup.lineup_type, lineup.team, len(starters) - len(ids),
+                )
+            return ids or None
+        # Compo Bzzoiro enregistree avec ses identifiants (API v2) : directe.
+        if ids:
+            return ids
     fx = await session.get(Fixture, lineup.fixture_id)
     ext = (getattr(fx, "external_id", None) or "").removeprefix("bzz_")
     if fx is None or not ext.isdigit():

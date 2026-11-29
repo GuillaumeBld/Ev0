@@ -296,6 +296,9 @@ async def ecrire_compos(
                 position=_POSITION_MAP.get(j.get("position") or "", "MID"),
                 is_starter=titulaire,
                 jersey_number=_entier(j.get("jersey_number")),
+                # L'API v2 rend l'identifiant Atlas (bzz_players.api_id) : sans
+                # lui, le calculateur ne sait pas quels joueurs cocher.
+                player_api_id=_entier(j.get("id")),
             ))
         ecrites += 1
 

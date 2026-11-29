@@ -8,6 +8,7 @@ import {
   getFixtures,
   getPenTakers,
   priceMatch,
+  saveProbableLineup,
   setPenTakers,
   type FixtureOut,
   type FixtureTeamLineup,
@@ -25,6 +26,17 @@ type PerSide<T> = Record<Side, T>
 const MIN_STARTERS = 5
 
 const isPlaceholder = (t: string) => /^[WL]\d+|TBD/i.test(t)
+
+/** Clé stable d'une liste de titulaires (l'ordre des clics ne compte pas). */
+const keyOf = (ids: number[]) => [...ids].sort((a, b) => a - b).join(',')
+
+/** Poste fin du moteur → ligne de la compo enregistrée (mêmes familles que team_xg._famille). */
+function familleDePoste(pos: string | null): string {
+  if (pos === 'GK') return 'GK'
+  if (pos && ['CB', 'FB', 'WB', 'DF'].includes(pos)) return 'DEF'
+  if (pos && ['CF_lone', 'CF_pair', 'SS', 'FW', 'winger'].includes(pos)) return 'FWD'
+  return 'MID'
+}
 
 /** Âge des cotes du marché, comme l'ancien bandeau de fraîcheur (« il y a 12 min », « il y a 2h05 »). */
 function fmtAge(iso: string): string {
@@ -52,7 +64,10 @@ function lineupNote(
   if (lineupFailed) parts.push('Compo indisponible (erreur de chargement) : coche les titulaires.')
   else if (!lineup?.starter_ids?.length) parts.push('Pas de compo connue : coche les titulaires.')
   else if (lineup.lineup_type === 'official') parts.push('Compo officielle.')
-  else parts.push('Compo probable — à confirmer à l’annonce officielle.')
+  else if (lineup.lineup_type === 'probable_manual')
+    parts.push('Ta compo enregistrée — remplacée automatiquement par l’officielle à l’annonce.')
+  else if (lineup.lineup_type === 'last_known') parts.push('Dernière compo officielle connue.')
+  else parts.push('Compo probable Bzzoiro — à confirmer à l’annonce officielle.')
   parts.push('Gardien non coté.')
   if (checked < MIN_STARTERS) parts.push(`Coche au moins ${MIN_STARTERS} titulaires pour recalculer.`)
   return [...parts, ...warnings.map(cleanWarning)].join(' ')
@@ -78,6 +93,9 @@ function CalculatorInner() {
   const [lineupFailed, setLineupFailed] = useState(false)
   const [mode, setMode] = useState<PerSide<TeamMode>>({ home: 'squad', away: 'squad' })
   const [starters, setStarters] = useState<PerSide<number[]>>({ home: [], away: [] })
+  // Titulaires tels qu'enregistrés / chargés : sert à savoir s'il reste des changements à enregistrer.
+  const [savedStarters, setSavedStarters] = useState<PerSide<string>>({ home: '', away: '' })
+  const [saving, setSaving] = useState<PerSide<'idle' | 'saving' | 'error'>>({ home: 'idle', away: 'idle' })
   const [bookOdds, setBookOdds] = useState<BookOddsByPlayer>(new Map())
   const [bookError, setBookError] = useState(false)
   const [pricing, setPricing] = useState<MatchPriceResponse | null>(null)
@@ -149,6 +167,8 @@ function CalculatorInner() {
     setLineupFailed(false)
     setMode({ home: 'squad', away: 'squad' })
     setStarters({ home: [], away: [] })
+    setSavedStarters({ home: '', away: '' })
+    setSaving({ home: 'idle', away: 'idle' })
     setPens({ home: null, away: null })
     setXgOv({ home: null, away: null })
     setStaleSince(null)
@@ -158,8 +178,15 @@ function CalculatorInner() {
       ([lu, pt, bo]) => {
         if (cancelled) return
         if (lu.status === 'fulfilled') {
+          const ids = { home: lu.value.home?.starter_ids ?? [], away: lu.value.away?.starter_ids ?? [] }
           setLineups({ home: lu.value.home, away: lu.value.away })
-          setStarters({ home: lu.value.home?.starter_ids ?? [], away: lu.value.away?.starter_ids ?? [] })
+          setStarters(ids)
+          setSavedStarters({ home: keyOf(ids.home), away: keyOf(ids.away) })
+          // Compo connue (Bzzoiro, officielle ou enregistrée) : on l'affiche d'emblée.
+          setMode({
+            home: ids.home.length >= MIN_STARTERS ? 'xi' : 'squad',
+            away: ids.away.length >= MIN_STARTERS ? 'xi' : 'squad',
+          })
         } else setLineupFailed(true)
         if (pt.status === 'fulfilled') setPens({ home: pt.value.home_pen_taker_id, away: pt.value.away_pen_taker_id })
         if (bo.status === 'fulfilled') setBookOdds(indexBookOdds(bo.value))
@@ -266,6 +293,34 @@ function CalculatorInner() {
     }))
 
   const fixture = useMemo(() => fixtures.find((f) => f.id === selectedId) ?? null, [fixtures, selectedId])
+
+  // Enregistre les titulaires cochés comme compo probable de l'équipe (retrouvée au retour sur le match).
+  const saveLineup = (side: Side) => {
+    if (selectedId == null || !pricing) return
+    const squad = side === 'home' ? pricing.home_players : pricing.away_players
+    const chosen = new Set(starters[side])
+    const players = squad
+      .filter((p) => chosen.has(p.player_id))
+      .map((p) => ({
+        player_name: p.player_name,
+        position: familleDePoste(p.position),
+        is_starter: true,
+        player_api_id: p.player_id,
+      }))
+    const team = side === 'home' ? pricing.home_team : pricing.away_team
+    setSaving((cur) => ({ ...cur, [side]: 'saving' }))
+    saveProbableLineup({ fixture_id: selectedId, team, players })
+      .then(() => {
+        if (selectedIdRef.current !== selectedId) return
+        setSavedStarters((cur) => ({ ...cur, [side]: keyOf(players.map((p) => p.player_api_id)) }))
+        setLineups((cur) => ({
+          ...cur,
+          [side]: { lineup_id: null, lineup_type: 'probable_manual', team, starter_ids: players.map((p) => p.player_api_id) },
+        }))
+        setSaving((cur) => ({ ...cur, [side]: 'idle' }))
+      })
+      .catch(() => setSaving((cur) => ({ ...cur, [side]: 'error' })))
+  }
 
   const homeName = pricing ? pricing.home_badge?.name_fr ?? pricing.home_team : fixture?.home_badge?.name_fr ?? fixture?.home_team
   const awayName = pricing ? pricing.away_badge?.name_fr ?? pricing.away_team : fixture?.away_badge?.name_fr ?? fixture?.away_team
@@ -374,6 +429,21 @@ function CalculatorInner() {
                         lineup={side === 'home' ? pricing.home_lineup_players : pricing.away_lineup_players}
                         starterIds={starters[side]}
                         onToggleStarter={toggleStarter(side)}
+                        saveState={
+                          // Officielle : elle prime sur tout, une compo enregistrée ne la remplacerait pas.
+                          lineups[side]?.lineup_type === 'official'
+                            ? null
+                            : saving[side] === 'saving'
+                              ? 'saving'
+                              : saving[side] === 'error'
+                                ? 'error'
+                                : keyOf(starters[side]) !== savedStarters[side]
+                                  ? 'dirty'
+                                  : lineups[side]?.lineup_type === 'probable_manual'
+                                    ? 'saved'
+                                    : null
+                        }
+                        onSave={checked >= MIN_STARTERS ? () => saveLineup(side) : undefined}
                         note={lineupNote(
                           lineups[side],
                           lineupFailed,

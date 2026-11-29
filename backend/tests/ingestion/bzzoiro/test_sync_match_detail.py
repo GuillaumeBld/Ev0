@@ -210,6 +210,8 @@ async def test_titulaires_et_remplacants_dans_la_meme_compo():
     assert joueurs[0].position == "GK"
     # le numero de maillot est parfois une chaine
     assert joueurs[1].jersey_number == 12
+    # l'identifiant Atlas est garde : c'est lui que le calculateur coche
+    assert [j.player_api_id for j in joueurs] == [823, 999]
 
 
 async def test_ne_supprime_jamais_une_compo_d_un_autre_type():

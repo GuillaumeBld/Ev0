@@ -306,6 +306,16 @@ export interface FixtureLineupsOut extends MatchBadges {
   away: FixtureTeamLineup | null
 }
 
+/** Enregistre (ou remplace) la compo probable saisie à la main pour une équipe d'un match.
+ *  Elle s'efface d'elle-même devant la compo officielle. */
+export async function saveProbableLineup(body: {
+  fixture_id: number
+  team: string
+  players: { player_name: string; position: string; is_starter: boolean; player_api_id: number }[]
+}): Promise<void> {
+  await api.post('/api/v1/lineups', body)
+}
+
 export async function getFixtureLineups(fixtureId: number): Promise<FixtureLineupsOut> {
   const { data } = await api.get(`/api/v1/lineups/fixture/${fixtureId}`)
   return data
