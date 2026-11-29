@@ -316,6 +316,25 @@ export async function saveProbableLineup(body: {
   await api.post('/api/v1/lineups', body)
 }
 
+/** État de la compo retenue d'une équipe (même priorité que le calcul). */
+export interface TeamLineupStatus {
+  lineup_type: 'official' | 'probable_manual' | 'bzzoiro' | 'probable_statshub' | string
+  /** Publication Bzzoiro (officielle) ou enregistrement. */
+  published_at: string | null
+}
+
+export interface FixtureLineupStatus {
+  fixture_id: number
+  home: TeamLineupStatus | null
+  away: TeamLineupStatus | null
+}
+
+/** État des compos de tous les matchs à venir (et en cours depuis moins de 2 h). */
+export async function getLineupsStatus(hours = 72): Promise<FixtureLineupStatus[]> {
+  const { data } = await api.get('/api/v1/lineups/status', { params: { hours } })
+  return data
+}
+
 export async function getFixtureLineups(fixtureId: number): Promise<FixtureLineupsOut> {
   const { data } = await api.get(`/api/v1/lineups/fixture/${fixtureId}`)
   return data
