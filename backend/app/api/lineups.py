@@ -6,7 +6,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api._badges import MatchBadges, badge_fields_for_fixtures
@@ -289,6 +289,77 @@ async def _starter_ids_for_lineup(
             lineup.team, fx.id, len(unresolved), unresolved,
         )
     return [pid for pid, _pos, _name in champ if pid is not None]
+
+
+class TeamLineupStatus(BaseModel):
+    # Compo retenue pour l'equipe (meme priorite que le calcul) :
+    # official | probable_manual | bzzoiro | probable_statshub
+    lineup_type: str
+    # Heure de publication chez Bzzoiro (officielle) ou d'enregistrement.
+    published_at: str | None = None
+
+
+class FixtureLineupStatus(BaseModel):
+    fixture_id: int
+    home: TeamLineupStatus | None
+    away: TeamLineupStatus | None
+
+
+@router.get("/lineups/status", response_model=list[FixtureLineupStatus])
+async def get_lineups_status(
+    hours: int = 72, session: AsyncSession = Depends(get_db)
+):
+    """Etat des compos de tous les matchs a venir (et en cours depuis moins de
+    2 h), en une requete : alimente le tableau des compos.
+
+    Une compo saisie a la main sans identifiants est ignoree, comme dans
+    resolve_lineup : elle ne sert pas au calcul.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from app.ingestion.lineup_resolver import PRIORITY
+
+    maintenant = datetime.now(UTC)
+    hours = max(1, min(hours, 24 * 14))
+    rows = (await session.execute(
+        select(
+            Fixture.id, Fixture.home_team, Fixture.away_team,
+            TeamLineup.team, TeamLineup.lineup_type,
+            TeamLineup.published_at, TeamLineup.created_at, TeamLineup.updated_at,
+            func.count(TeamLineupPlayer.id).filter(TeamLineupPlayer.is_starter.is_(True)),
+            func.count(TeamLineupPlayer.player_api_id).filter(TeamLineupPlayer.is_starter.is_(True)),
+        )
+        .join(TeamLineup, TeamLineup.fixture_id == Fixture.id)
+        .join(TeamLineupPlayer, TeamLineupPlayer.lineup_id == TeamLineup.id, isouter=True)
+        .where(
+            Fixture.kickoff_utc > maintenant - timedelta(hours=2),
+            Fixture.kickoff_utc <= maintenant + timedelta(hours=hours),
+            TeamLineup.lineup_type.in_(list(PRIORITY)),
+        )
+        .group_by(Fixture.id, TeamLineup.id)
+    )).all()
+
+    meilleures: dict[tuple[int, str], tuple[int, TeamLineupStatus]] = {}
+    equipes: dict[int, tuple[str, str]] = {}
+    for fid, home, away, team, ltype, pub, created, updated, titulaires, avec_id in rows:
+        equipes[fid] = (home, away)
+        if not titulaires or (ltype in MANUAL_TYPES and not avec_id):
+            continue
+        rang = PRIORITY.get(ltype, 99)
+        quand = pub or updated or created
+        cur = meilleures.get((fid, team))
+        if cur is None or rang < cur[0]:
+            meilleures[(fid, team)] = (rang, TeamLineupStatus(
+                lineup_type=ltype, published_at=quand.isoformat() if quand else None))
+
+    out = []
+    for fid, (home, away) in equipes.items():
+        h = meilleures.get((fid, home))
+        a = meilleures.get((fid, away))
+        if h or a:
+            out.append(FixtureLineupStatus(
+                fixture_id=fid, home=h[1] if h else None, away=a[1] if a else None))
+    return out
 
 
 # ── Routes ─────────────────────────────────────────────────────────────────

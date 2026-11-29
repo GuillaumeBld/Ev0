@@ -12,7 +12,7 @@ export type LineupPlayer = {
 }
 
 export type LineupData = {
-  lineup_type: "official" | "probable_statshub" | "probable_manual" | "last_known"
+  lineup_type: "official" | "bzzoiro" | "probable_statshub" | "probable_manual" | "last_known"
   lineup_id: number | null
   team: string
   players: LineupPlayer[]
@@ -21,7 +21,8 @@ export type LineupData = {
 const BADGE_CONFIG = {
   official:           { label: "Officielle",  className: "bg-green-600 text-white hover:bg-green-600" },
   probable_statshub:  { label: "StatsHub",    className: "bg-blue-500 text-white hover:bg-blue-500" },
-  probable_manual:    { label: "Probable",    className: "bg-orange-500 text-white hover:bg-orange-500" },
+  bzzoiro:            { label: "Probable",    className: "bg-sky-600 text-white hover:bg-sky-600" },
+  probable_manual:    { label: "La tienne",   className: "bg-orange-500 text-white hover:bg-orange-500" },
   last_known:         { label: "Dernière compo", className: "bg-gray-500 text-white hover:bg-ev-surface2" },
 }
 
