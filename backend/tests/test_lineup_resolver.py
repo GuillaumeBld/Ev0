@@ -63,3 +63,10 @@ async def test_resolve_returns_none_when_empty():
         _overrides=[],
     )
     assert result is None
+
+
+
+def test_compo_enregistree_passe_devant_la_probable_bzzoiro():
+    """Une compo probable enregistree a la main bat la probable Bzzoiro,
+    l'officielle bat les deux."""
+    assert PRIORITY["official"] < PRIORITY["probable_manual"] < PRIORITY["bzzoiro"]

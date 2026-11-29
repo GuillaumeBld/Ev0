@@ -29,6 +29,8 @@ export function TeamOddsTable({
   starterIds,
   onToggleStarter,
   note,
+  saveState,
+  onSave,
   bookOdds,
   penTakerId,
   onPenTaker,
@@ -46,6 +48,10 @@ export function TeamOddsTable({
   onToggleStarter: (playerId: number) => void
   /** Ligne courte sous l'en-tête en mode Compo (signalements de l'API inclus). */
   note: string | null
+  /** État de la compo cochée vis-à-vis de celle enregistrée ; null = pas de bouton (compo officielle intacte). */
+  saveState?: 'dirty' | 'saved' | 'saving' | 'error' | null
+  /** Enregistre la compo cochée ; absent tant qu'il n'y a pas assez de titulaires. */
+  onSave?: () => void
   bookOdds: BookOddsByPlayer
   /** Tireur de penalty choisi à la main (null = détection automatique). */
   penTakerId: number | null
@@ -173,9 +179,24 @@ export function TeamOddsTable({
           </span>
         </span>
       </div>
-      {isXi && note && (
-        <div className={s.faint} style={{ fontSize: 12, padding: '0 14px 8px' }}>
-          {note}
+      {isXi && (note || saveState) && (
+        <div
+          className={s.faint}
+          style={{ fontSize: 12, padding: '0 14px 8px', display: 'flex', gap: 12, alignItems: 'baseline', flexWrap: 'wrap' }}
+        >
+          {note && <span style={{ flex: '1 1 260px' }}>{note}</span>}
+          {saveState === 'saved' && <span style={{ color: '#8fd9ad' }}>✓ Compo enregistrée</span>}
+          {saveState === 'saving' && <span>Enregistrement…</span>}
+          {(saveState === 'dirty' || saveState === 'error') && (
+            <button
+              className={s.saveBtn}
+              onClick={onSave}
+              disabled={!onSave}
+              title={onSave ? 'Garder cette compo pour ce match, même après avoir quitté la page' : 'Coche au moins 5 titulaires'}
+            >
+              {saveState === 'error' ? 'Échec — réessayer' : 'Enregistrer la compo'}
+            </button>
+          )}
         </div>
       )}
       <div className={s.scrollX}>

@@ -318,9 +318,13 @@ async def test_compo_officielle_rend_les_identifiants_des_titulaires_de_champ():
     ]
     res = MagicMock()
     res.scalars.return_value.all.return_value = slots
+    # Compo ancienne, enregistree sans identifiants -> repli sur les places resolues.
+    sans_ids = MagicMock()
+    sans_ids.scalars.return_value.all.return_value = [
+        SimpleNamespace(is_starter=True, position="DEF", player_api_id=None)]
     session = AsyncMock()
     session.get = AsyncMock(side_effect=get)
-    session.execute = AsyncMock(return_value=res)
+    session.execute = AsyncMock(side_effect=[sans_ids, res])
 
     with patch.object(lineups_api.logger, "warning") as warn:
         ids = await lineups_api._starter_ids_for_lineup(99, session)
@@ -455,3 +459,25 @@ def test_alerte_incidents_du_calculateur_une_seule_fois(monkeypatch):
         ("Calculateur : équipe non reliée à l'Atlas — X", "incidents"),
         ("Calculateur : équipe non reliée à l'Atlas — Y", "incidents"),
     ]
+
+
+
+async def test_compo_bzzoiro_avec_identifiants_lue_directement():
+    """Compo de l'API v2 enregistree avec ses identifiants : le calculateur
+    recoit les titulaires de champ sans passer par les places resolues."""
+    from types import SimpleNamespace
+
+    import app.api.lineups as lineups_api
+
+    session = AsyncMock()
+    session.get = AsyncMock(return_value=SimpleNamespace(
+        lineup_type="official", fixture_id=7, team="Auxerre"))
+    res = MagicMock()
+    res.scalars.return_value.all.return_value = [
+        SimpleNamespace(is_starter=True, position="GK", player_api_id=6121),
+        SimpleNamespace(is_starter=True, position="DEF", player_api_id=4627),
+        SimpleNamespace(is_starter=False, position="GK", player_api_id=16873),
+    ]
+    session.execute = AsyncMock(return_value=res)
+
+    assert await lineups_api._starter_ids_for_lineup(99, session) == [4627]

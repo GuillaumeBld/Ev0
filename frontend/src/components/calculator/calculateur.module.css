@@ -248,3 +248,8 @@
 .linkBtn { all: unset; cursor: pointer; color: #8ab4ff; }
 .linkBtn:hover { color: #b3ceff; text-decoration: underline; }
 .linkBtn:focus-visible { outline: 2px solid #4c8dff; }
+
+.saveBtn { font: 600 12px inherit; font-family: inherit; cursor: pointer; color: #0b1a12; background: #3fb47a; border: 0; border-radius: 6px; padding: 5px 12px; white-space: nowrap; }
+.saveBtn:hover { background: #57c88e; }
+.saveBtn:disabled { cursor: not-allowed; opacity: .5; }
+.saveBtn:focus-visible { outline: 2px solid #4c8dff; outline-offset: 2px; }

@@ -23,8 +23,10 @@ MANUAL_TYPES: frozenset[str] = frozenset({"probable_manual", "probable_statshub"
 
 PRIORITY: dict[str, int] = {
     "official": 0,
-    "bzzoiro": 1,
-    "probable_manual": 2,
+    # Compo probable enregistree a la main : passe devant la probable Bzzoiro
+    # (c'est un choix explicite), s'efface devant l'officielle.
+    "probable_manual": 1,
+    "bzzoiro": 2,
     "probable_statshub": 3,  # legacy — no longer created, kept for existing DB rows
     "last_known": 4,
 }
