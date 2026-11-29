@@ -20,7 +20,8 @@ interface Recommendation {
   fixtureName?: string
   market: string
   supersub_market_type?: 'standard' | 'supersub'
-  bet_type?: 'goal' | 'assist'
+  /** Pari réel : 'goalscorer' / 'assist' (market vaut standard / supersub pour les recos joueurs). */
+  bet_type?: string | null
   fairOdds: number
   bestOdds: number
   bookmaker: string
@@ -96,6 +97,11 @@ export function RecommendationCard({ recommendation: rec }: RecommendationCardPr
     rec.edge >= 0.08 ? 'border-l-emerald-500/60' :
     'border-l-emerald-500/30'
 
+  // Buteur ou passeur : d'après le pari (bet_type), le marché ne dit que « avec / sans remplaçant ».
+  const isGoalscorer =
+    rec.bet_type === 'goalscorer' || rec.bet_type === 'goal' ||
+    (rec.bet_type == null && (rec.market === 'goalscorer' || rec.market === 'Buteur'))
+
   // Semantic confidence coloring
   const confidenceColor =
     rec.confidence >= 0.7 ? 'text-amber-400' :
@@ -122,11 +128,11 @@ export function RecommendationCard({ recommendation: rec }: RecommendationCardPr
                 'inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border uppercase tracking-wide',
                 rec.market === 'h2h'
                   ? 'bg-purple-500/[0.08] text-purple-400 border-purple-500/20'
-                  : rec.market === 'goalscorer'
+                  : isGoalscorer
                     ? 'bg-orange-500/[0.08] text-orange-400 border-orange-500/20'
                     : 'bg-sky-500/[0.08] text-sky-400 border-sky-500/20'
               )}>
-                {rec.market === 'h2h' ? '1X2' : rec.market === 'goalscorer' ? 'Buteur' : 'Passeur'}
+                {rec.market === 'h2h' ? '1X2' : isGoalscorer ? 'Buteur' : 'Passeur'}
               </span>
               <XgSourceBadge source={rec.xg_source} />
               <span className="text-[10px] text-ev-t5 font-mono">{timeStr}</span>
@@ -315,7 +321,6 @@ export function RecommendationCard({ recommendation: rec }: RecommendationCardPr
             {rec.explanation?.inputs ? (() => {
               const inputs = rec.explanation.inputs
               const calc = rec.explanation.calculation || {}
-              const isGoalscorer = rec.market === 'goalscorer' || rec.market === 'Buteur'
               return (
                 <>
                   <p>

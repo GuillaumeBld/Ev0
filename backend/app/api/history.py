@@ -19,6 +19,17 @@ from app.services.competitions import (
     league_key_for,
 )
 
+
+def pari_affiche(rec) -> str:
+    """Buteur / passeur d'une reco. Les recos joueurs sont stockees en
+    market_type standard / supersub (avec ou sans remplacant) ; le pari est
+    dans bet_type. Sans ce detour, tout pari avec remplacant s'affichait
+    « Passeur »."""
+    mt = getattr(rec.market_type, "value", rec.market_type)
+    if mt in ("standard", "supersub") and getattr(rec, "bet_type", None) in ("goalscorer", "assist"):
+        return rec.bet_type
+    return mt
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
@@ -140,7 +151,7 @@ async def get_history(
                 fixture_name=fixture_name,
                 player_name=rec.player_name,
                 player_id=rec.player_id,
-                market_type=rec.market_type,
+                market_type=pari_affiche(rec),
                 best_odds=rec.best_odds,
                 fair_odds=rec.fair_odds,
                 edge=rec.edge,
@@ -216,7 +227,7 @@ async def get_autoflat_history(
                 fixture_name=fixture_name,
                 player_name=rec.player_name,
                 player_id=rec.player_id,
-                market_type=rec.market_type,
+                market_type=pari_affiche(rec),
                 best_odds=rec.best_odds,
                 fair_odds=rec.fair_odds,
                 edge=rec.edge,
