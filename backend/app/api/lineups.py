@@ -135,10 +135,10 @@ class LineupOut(BaseModel):
     # compo : jamais les noms. None quand la compo n'a pas d'origine Bzzoiro
     # (compo saisie à la main) ; le gardien est exclu (pas coté buteur).
     starter_ids: list[int] | None = None
-    # L'autre compo du match, pour basculer dans le calculateur : ta compo
-    # enregistree quand l'officielle (ou la probable Bzzoiro) est retenue, et
-    # inversement. None s'il n'y en a pas (ou sans identifiants).
-    alternative: LineupOut | None = None
+    # Les autres compos du match, pour basculer dans le calculateur :
+    # officielle, probable Bzzoiro, ta compo enregistree (hors compo retenue,
+    # seulement celles avec identifiants).
+    alternatives: list[LineupOut] = []
 
 
 class FixtureLineupsOut(MatchBadges):
@@ -295,32 +295,28 @@ async def _starter_ids_for_lineup(
     return [pid for pid, _pos, _name in champ if pid is not None]
 
 
-# Compo retenue -> types de l'autre compo proposee en bascule.
-_ALTERNATIVES: dict[str, tuple[str, ...]] = {
-    "official": ("probable_manual",),
-    "bzzoiro": ("probable_manual",),
-    "probable_manual": ("official", "bzzoiro"),
-}
+# Compos proposees en bascule dans le calculateur (en plus de la compo retenue).
+_BASCULE: tuple[str, ...] = ("official", "bzzoiro", "probable_manual")
 
 
-async def _alternative_lineup(
+async def _alternative_lineups(
     fixture_id: int, team: str, retenue: str, session: AsyncSession
-) -> LineupOut | None:
-    """L'autre compo du match pour cette equipe (voir _ALTERNATIVES), la
-    meilleure par priorite, avec ses titulaires identifies. None sinon."""
-    from app.ingestion.lineup_resolver import PRIORITY, manual_lineup_has_ids
+) -> list[LineupOut]:
+    """Les autres compos du match pour cette equipe (officielle, probable
+    Bzzoiro, ta compo enregistree), hors compo retenue, avec leurs titulaires
+    identifies. Ordre : officielle, probable Bzzoiro, la tienne."""
+    from app.ingestion.lineup_resolver import manual_lineup_has_ids
 
-    types = _ALTERNATIVES.get(retenue)
-    if not types:
-        return None
+    types = [t for t in _BASCULE if t != retenue]
     rows = (await session.execute(
         select(TeamLineup).where(
             TeamLineup.fixture_id == fixture_id,
             TeamLineup.team == team,
-            TeamLineup.lineup_type.in_(list(types)),
+            TeamLineup.lineup_type.in_(types),
         )
     )).scalars().all()
-    for lu in sorted(rows, key=lambda x: PRIORITY.get(x.lineup_type, 99)):
+    out: list[LineupOut] = []
+    for lu in sorted(rows, key=lambda x: _BASCULE.index(x.lineup_type)):
         players = (await session.execute(
             select(TeamLineupPlayer).where(TeamLineupPlayer.lineup_id == lu.id)
         )).scalars().all()
@@ -329,14 +325,14 @@ async def _alternative_lineup(
         ids = await _starter_ids_for_lineup(lu.id, session)
         if not ids:
             continue
-        return LineupOut(
+        out.append(LineupOut(
             lineup_id=lu.id,
             lineup_type=lu.lineup_type,
             team=team,
             players=await _hydrate_strikers(players, session),
             starter_ids=ids,
-        )
-    return None
+        ))
+    return out
 
 
 class TeamLineupStatus(BaseModel):
@@ -444,7 +440,7 @@ async def get_fixture_lineups(
             team=home_res.team,
             players=home_players,
             starter_ids=await _starter_ids_for_lineup(home_res.lineup_id, session),
-            alternative=await _alternative_lineup(
+            alternatives=await _alternative_lineups(
                 fixture_id, home_res.team, home_res.lineup_type, session),
         )
 
@@ -457,7 +453,7 @@ async def get_fixture_lineups(
             team=away_res.team,
             players=away_players,
             starter_ids=await _starter_ids_for_lineup(away_res.lineup_id, session),
-            alternative=await _alternative_lineup(
+            alternatives=await _alternative_lineups(
                 fixture_id, away_res.team, away_res.lineup_type, session),
         )
 

@@ -55,6 +55,17 @@ function compoLabel(type: string): string {
   return 'Dernière connue'
 }
 
+/** Ordre des boutons de la bascule. */
+const ORDRE_BASCULE = ['official', 'bzzoiro', 'probable_manual']
+/** Priorité du site pour la compo retenue (lineup_resolver.PRIORITY). */
+const PRIORITE = ['official', 'probable_manual', 'bzzoiro']
+
+/** Toutes les compos d'une équipe (retenue + autres), sans le champ alternatives. */
+function toutesLesCompos(main: FixtureTeamLineup | null | undefined): FixtureTeamLineup[] {
+  if (!main) return []
+  return [{ ...main, alternatives: [] }, ...(main.alternatives ?? [])]
+}
+
 /** Pas et plancher de l'ajustement manuel du xG. */
 const XG_STEP = 0.1
 const XG_MIN = 0.1
@@ -80,7 +91,12 @@ function lineupNote(
         : 'Ta compo enregistrée — remplacée automatiquement par l’officielle à l’annonce.',
     )
   else if (lineup.lineup_type === 'last_known') parts.push('Dernière compo officielle connue.')
-  else parts.push('Compo probable Bzzoiro — à confirmer à l’annonce officielle.')
+  else
+    parts.push(
+      officialOut
+        ? 'Compo probable Bzzoiro d’avant l’annonce (les recos du site restent calculées sur l’officielle).'
+        : 'Compo probable Bzzoiro — à confirmer à l’annonce officielle.',
+    )
   parts.push('Gardien non coté.')
   if (checked < MIN_STARTERS) parts.push(`Coche au moins ${MIN_STARTERS} titulaires pour recalculer.`)
   return [...parts, ...warnings.map(cleanWarning)].join(' ')
@@ -107,8 +123,8 @@ function CalculatorInner() {
   const [mode, setMode] = useState<PerSide<TeamMode>>({ home: 'squad', away: 'squad' })
   const [starters, setStarters] = useState<PerSide<number[]>>({ home: [], away: [] })
   // Titulaires tels qu'enregistrés / chargés : sert à savoir s'il reste des changements à enregistrer.
-  // Compo affichée : celle retenue par le site ('main') ou l'autre compo du match ('alt').
-  const [choice, setChoice] = useState<PerSide<'main' | 'alt'>>({ home: 'main', away: 'main' })
+  // Compo affichée, par type (official | bzzoiro | probable_manual) ; null = compo retenue par le site.
+  const [choice, setChoice] = useState<PerSide<string | null>>({ home: null, away: null })
   const [savedStarters, setSavedStarters] = useState<PerSide<string>>({ home: '', away: '' })
   const [saving, setSaving] = useState<PerSide<'idle' | 'saving' | 'error'>>({ home: 'idle', away: 'idle' })
   const [bookOdds, setBookOdds] = useState<BookOddsByPlayer>(new Map())
@@ -183,7 +199,7 @@ function CalculatorInner() {
     setMode({ home: 'squad', away: 'squad' })
     setStarters({ home: [], away: [] })
     setSavedStarters({ home: '', away: '' })
-    setChoice({ home: 'main', away: 'main' })
+    setChoice({ home: null, away: null })
     setSaving({ home: 'idle', away: 'idle' })
     setPens({ home: null, away: null })
     setXgOv({ home: null, away: null })
@@ -310,13 +326,12 @@ function CalculatorInner() {
 
   const fixture = useMemo(() => fixtures.find((f) => f.id === selectedId) ?? null, [fixtures, selectedId])
 
-  // Bascule entre la compo retenue et l'autre compo du match (ex. officielle ↔ ta compo).
-  const switchCompo = (side: Side, to: 'main' | 'alt') => {
-    const main = lineups[side]
-    const lu = to === 'alt' ? main?.alternative : main
+  // Bascule entre les compos du match (officielle, probable Bzzoiro, la tienne).
+  const switchCompo = (side: Side, type: string) => {
+    const lu = toutesLesCompos(lineups[side]).find((c) => c.lineup_type === type)
     if (!lu?.starter_ids?.length) return
     const ids = lu.starter_ids
-    setChoice((cur) => ({ ...cur, [side]: to }))
+    setChoice((cur) => ({ ...cur, [side]: type }))
     setStarters((cur) => ({ ...cur, [side]: ids }))
     setSavedStarters((cur) => ({ ...cur, [side]: keyOf(ids) }))
     setSaving((cur) => ({ ...cur, [side]: 'idle' }))
@@ -349,15 +364,14 @@ function CalculatorInner() {
           starter_ids: players.map((p) => p.player_api_id),
         }
         setLineups((cur) => {
-          const main = cur[side]
-          // L'officielle prime : ta compo reste l'autre compo, accessible par la bascule.
-          if (main?.lineup_type === 'official') return { ...cur, [side]: { ...main, alternative: mine } }
-          // Sinon ta compo devient la compo retenue ; la probable Bzzoiro passe en bascule.
-          const other = main?.lineup_type === 'bzzoiro' ? { ...main, alternative: null } : main?.alternative ?? null
-          return { ...cur, [side]: { ...mine, alternative: other } }
+          // Ta compo remplace l'ancienne ; la compo retenue suit la priorité du site
+          // (officielle > la tienne > probable Bzzoiro), les autres restent en bascule.
+          const compos = [...toutesLesCompos(cur[side]).filter((c) => c.lineup_type !== 'probable_manual'), mine]
+          compos.sort((x, y) => PRIORITE.indexOf(x.lineup_type) - PRIORITE.indexOf(y.lineup_type))
+          const [retenue, ...autres] = compos
+          return { ...cur, [side]: { ...retenue, alternatives: autres } }
         })
-        // Officielle retenue : ta compo est l'autre compo (on reste dessus) ; sinon elle devient la compo retenue.
-        setChoice((cur) => ({ ...cur, [side]: lineups[side]?.lineup_type === 'official' ? 'alt' : 'main' }))
+        setChoice((cur) => ({ ...cur, [side]: 'probable_manual' }))
         setSaving((cur) => ({ ...cur, [side]: 'idle' }))
       })
       .catch(() => setSaving((cur) => ({ ...cur, [side]: 'error' })))
@@ -459,18 +473,18 @@ function CalculatorInner() {
                     const squadIds = new Set(squad.map((p) => p.player_id))
                     const checked = starters[side].filter((id) => squadIds.has(id)).length
                     const main = lineups[side]
-                    const alt = main?.alternative
-                    const active = choice[side] === 'alt' && alt ? alt : main
-                    const officialOut = main?.lineup_type === 'official'
+                    const compos = toutesLesCompos(main)
+                    const active = compos.find((c) => c.lineup_type === choice[side]) ?? main
+                    const officialOut = compos.some((c) => c.lineup_type === 'official')
+                    const proposees = compos
+                      .filter((c) => ORDRE_BASCULE.includes(c.lineup_type) && (c.starter_ids?.length ?? 0) >= MIN_STARTERS)
+                      .sort((x, y) => ORDRE_BASCULE.indexOf(x.lineup_type) - ORDRE_BASCULE.indexOf(y.lineup_type))
                     const switcher =
-                      main?.starter_ids?.length && alt?.starter_ids?.length && alt.starter_ids.length >= MIN_STARTERS
+                      proposees.length >= 2
                         ? {
-                            options: [
-                              { value: 'main', label: compoLabel(main.lineup_type) },
-                              { value: 'alt', label: compoLabel(alt.lineup_type) },
-                            ],
-                            value: choice[side],
-                            onChange: (v: string) => switchCompo(side, v as 'main' | 'alt'),
+                            options: proposees.map((c) => ({ value: c.lineup_type, label: compoLabel(c.lineup_type) })),
+                            value: active?.lineup_type ?? '',
+                            onChange: (v: string) => switchCompo(side, v),
                           }
                         : null
                     return (

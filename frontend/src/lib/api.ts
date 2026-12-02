@@ -296,8 +296,8 @@ export interface FixtureTeamLineup {
   team: string
   // Titulaires de champ par identifiant (gardien exclu) ; null = compo sans identifiants
   starter_ids: number[] | null
-  // L'autre compo du match (ta compo enregistrée ↔ officielle / probable Bzzoiro), pour basculer.
-  alternative?: FixtureTeamLineup | null
+  // Les autres compos du match (officielle, probable Bzzoiro, ta compo enregistrée), pour basculer.
+  alternatives?: FixtureTeamLineup[]
 }
 
 export interface FixtureLineupsOut extends MatchBadges {
