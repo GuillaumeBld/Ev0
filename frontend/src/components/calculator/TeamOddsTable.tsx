@@ -31,6 +31,7 @@ export function TeamOddsTable({
   note,
   saveState,
   onSave,
+  switcher,
   bookOdds,
   penTakerId,
   onPenTaker,
@@ -52,6 +53,8 @@ export function TeamOddsTable({
   saveState?: 'dirty' | 'saved' | 'saving' | 'error' | null
   /** Enregistre la compo cochée ; absent tant qu'il n'y a pas assez de titulaires. */
   onSave?: () => void
+  /** Bascule entre deux compos du match (ex. Officielle ↔ La tienne) ; null = une seule compo. */
+  switcher?: { options: { value: string; label: string }[]; value: string; onChange: (v: string) => void } | null
   bookOdds: BookOddsByPlayer
   /** Tireur de penalty choisi à la main (null = détection automatique). */
   penTakerId: number | null
@@ -179,6 +182,18 @@ export function TeamOddsTable({
           </span>
         </span>
       </div>
+      {switcher && (
+        <div style={{ padding: '0 14px 8px', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span className={s.faint} style={{ fontSize: 12 }}>Compo :</span>
+          <span className={s.seg} role="group" aria-label="Compo affichée">
+            {switcher.options.map((o) => (
+              <button key={o.value} className={switcher.value === o.value ? s.on : ''} onClick={() => switcher.onChange(o.value)}>
+                {o.label}
+              </button>
+            ))}
+          </span>
+        </div>
+      )}
       {isXi && (note || saveState) && (
         <div
           className={s.faint}

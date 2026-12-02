@@ -47,6 +47,14 @@ function fmtAge(iso: string): string {
   return rem > 0 ? `il y a ${h}h${String(rem).padStart(2, '0')}` : `il y a ${h}h`
 }
 
+/** Nom court d'une compo pour la bascule. */
+function compoLabel(type: string): string {
+  if (type === 'official') return 'Officielle'
+  if (type === 'probable_manual') return 'La tienne'
+  if (type === 'bzzoiro') return 'Probable Bzzoiro'
+  return 'Dernière connue'
+}
+
 /** Pas et plancher de l'ajustement manuel du xG. */
 const XG_STEP = 0.1
 const XG_MIN = 0.1
@@ -59,13 +67,18 @@ function lineupNote(
   lineupFailed: boolean,
   checked: number,
   warnings: string[],
+  officialOut = false,
 ): string {
   const parts: string[] = []
   if (lineupFailed) parts.push('Compo indisponible (erreur de chargement) : coche les titulaires.')
   else if (!lineup?.starter_ids?.length) parts.push('Pas de compo connue : coche les titulaires.')
   else if (lineup.lineup_type === 'official') parts.push('Compo officielle.')
   else if (lineup.lineup_type === 'probable_manual')
-    parts.push('Ta compo enregistrée — remplacée automatiquement par l’officielle à l’annonce.')
+    parts.push(
+      officialOut
+        ? 'Ta compo enregistrée (l’officielle est sortie : les recos du site restent calculées sur l’officielle).'
+        : 'Ta compo enregistrée — remplacée automatiquement par l’officielle à l’annonce.',
+    )
   else if (lineup.lineup_type === 'last_known') parts.push('Dernière compo officielle connue.')
   else parts.push('Compo probable Bzzoiro — à confirmer à l’annonce officielle.')
   parts.push('Gardien non coté.')
@@ -94,6 +107,8 @@ function CalculatorInner() {
   const [mode, setMode] = useState<PerSide<TeamMode>>({ home: 'squad', away: 'squad' })
   const [starters, setStarters] = useState<PerSide<number[]>>({ home: [], away: [] })
   // Titulaires tels qu'enregistrés / chargés : sert à savoir s'il reste des changements à enregistrer.
+  // Compo affichée : celle retenue par le site ('main') ou l'autre compo du match ('alt').
+  const [choice, setChoice] = useState<PerSide<'main' | 'alt'>>({ home: 'main', away: 'main' })
   const [savedStarters, setSavedStarters] = useState<PerSide<string>>({ home: '', away: '' })
   const [saving, setSaving] = useState<PerSide<'idle' | 'saving' | 'error'>>({ home: 'idle', away: 'idle' })
   const [bookOdds, setBookOdds] = useState<BookOddsByPlayer>(new Map())
@@ -168,6 +183,7 @@ function CalculatorInner() {
     setMode({ home: 'squad', away: 'squad' })
     setStarters({ home: [], away: [] })
     setSavedStarters({ home: '', away: '' })
+    setChoice({ home: 'main', away: 'main' })
     setSaving({ home: 'idle', away: 'idle' })
     setPens({ home: null, away: null })
     setXgOv({ home: null, away: null })
@@ -294,6 +310,19 @@ function CalculatorInner() {
 
   const fixture = useMemo(() => fixtures.find((f) => f.id === selectedId) ?? null, [fixtures, selectedId])
 
+  // Bascule entre la compo retenue et l'autre compo du match (ex. officielle ↔ ta compo).
+  const switchCompo = (side: Side, to: 'main' | 'alt') => {
+    const main = lineups[side]
+    const lu = to === 'alt' ? main?.alternative : main
+    if (!lu?.starter_ids?.length) return
+    const ids = lu.starter_ids
+    setChoice((cur) => ({ ...cur, [side]: to }))
+    setStarters((cur) => ({ ...cur, [side]: ids }))
+    setSavedStarters((cur) => ({ ...cur, [side]: keyOf(ids) }))
+    setSaving((cur) => ({ ...cur, [side]: 'idle' }))
+    setMode((cur) => ({ ...cur, [side]: 'xi' }))
+  }
+
   // Enregistre les titulaires cochés comme compo probable de l'équipe (retrouvée au retour sur le match).
   const saveLineup = (side: Side) => {
     if (selectedId == null || !pricing) return
@@ -313,10 +342,22 @@ function CalculatorInner() {
       .then(() => {
         if (selectedIdRef.current !== selectedId) return
         setSavedStarters((cur) => ({ ...cur, [side]: keyOf(players.map((p) => p.player_api_id)) }))
-        setLineups((cur) => ({
-          ...cur,
-          [side]: { lineup_id: null, lineup_type: 'probable_manual', team, starter_ids: players.map((p) => p.player_api_id) },
-        }))
+        const mine: FixtureTeamLineup = {
+          lineup_id: null,
+          lineup_type: 'probable_manual',
+          team,
+          starter_ids: players.map((p) => p.player_api_id),
+        }
+        setLineups((cur) => {
+          const main = cur[side]
+          // L'officielle prime : ta compo reste l'autre compo, accessible par la bascule.
+          if (main?.lineup_type === 'official') return { ...cur, [side]: { ...main, alternative: mine } }
+          // Sinon ta compo devient la compo retenue ; la probable Bzzoiro passe en bascule.
+          const other = main?.lineup_type === 'bzzoiro' ? { ...main, alternative: null } : main?.alternative ?? null
+          return { ...cur, [side]: { ...mine, alternative: other } }
+        })
+        // Officielle retenue : ta compo est l'autre compo (on reste dessus) ; sinon elle devient la compo retenue.
+        setChoice((cur) => ({ ...cur, [side]: lineups[side]?.lineup_type === 'official' ? 'alt' : 'main' }))
         setSaving((cur) => ({ ...cur, [side]: 'idle' }))
       })
       .catch(() => setSaving((cur) => ({ ...cur, [side]: 'error' })))
@@ -417,6 +458,21 @@ function CalculatorInner() {
                     const squad = side === 'home' ? pricing.home_players : pricing.away_players
                     const squadIds = new Set(squad.map((p) => p.player_id))
                     const checked = starters[side].filter((id) => squadIds.has(id)).length
+                    const main = lineups[side]
+                    const alt = main?.alternative
+                    const active = choice[side] === 'alt' && alt ? alt : main
+                    const officialOut = main?.lineup_type === 'official'
+                    const switcher =
+                      main?.starter_ids?.length && alt?.starter_ids?.length && alt.starter_ids.length >= MIN_STARTERS
+                        ? {
+                            options: [
+                              { value: 'main', label: compoLabel(main.lineup_type) },
+                              { value: 'alt', label: compoLabel(alt.lineup_type) },
+                            ],
+                            value: choice[side],
+                            onChange: (v: string) => switchCompo(side, v as 'main' | 'alt'),
+                          }
+                        : null
                     return (
                       <TeamOddsTable
                         key={side}
@@ -431,7 +487,7 @@ function CalculatorInner() {
                         onToggleStarter={toggleStarter(side)}
                         saveState={
                           // Officielle : elle prime sur tout, une compo enregistrée ne la remplacerait pas.
-                          lineups[side]?.lineup_type === 'official'
+                          active?.lineup_type === 'official'
                             ? null
                             : saving[side] === 'saving'
                               ? 'saving'
@@ -439,16 +495,18 @@ function CalculatorInner() {
                                 ? 'error'
                                 : keyOf(starters[side]) !== savedStarters[side]
                                   ? 'dirty'
-                                  : lineups[side]?.lineup_type === 'probable_manual'
+                                  : active?.lineup_type === 'probable_manual'
                                     ? 'saved'
                                     : null
                         }
+                        switcher={switcher}
                         onSave={checked >= MIN_STARTERS ? () => saveLineup(side) : undefined}
                         note={lineupNote(
-                          lineups[side],
+                          active,
                           lineupFailed,
                           checked,
                           (side === 'home' ? pricing.home_lineup_warnings : pricing.away_lineup_warnings) ?? [],
+                          officialOut,
                         )}
                         bookOdds={bookOdds}
                         penTakerId={pens[side]}
