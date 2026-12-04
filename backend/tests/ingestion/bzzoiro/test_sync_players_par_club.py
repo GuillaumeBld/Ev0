@@ -44,6 +44,22 @@ def test_identifiant_de_l_espace_evenements_prioritaire():
     assert v["current_team_name"] == "Inter"
 
 
+def test_champs_renommes_de_la_v2():
+    """v2 : height -> height_cm, market_value -> market_value_eur."""
+    from datetime import UTC, datetime
+
+    v = build_player_values(
+        {"id": 2373, "name": "Aaron Hickey", "height_cm": 185, "market_value_eur": 21000000,
+         "current_team_id": 16, "current_team": {"id": 16, "name": "Brentford"},
+         "national_team_id": 466, "national_team": {"id": 466, "name": "Scotland"}},
+        datetime.now(UTC),
+    )
+    assert v["height"] == 185
+    assert v["market_value"] == 21000000
+    assert v["current_team_api_id"] == 16
+    assert v["national_team_api_id"] == 466
+
+
 def test_joueur_sans_identifiant_est_ignore():
     from datetime import UTC, datetime
 
@@ -60,7 +76,7 @@ async def test_charge_l_effectif_d_un_club():
     n = await sync_players_for_team(_session(), client, 77)
 
     assert n == 2
-    client.get_all.assert_called_once_with("/api/players/", {"team": 77})
+    client.get_all.assert_called_once_with("/api/v2/players/", {"team_id": 77, "limit": 200})
 
 
 async def test_club_sans_joueur_n_ecrit_rien():

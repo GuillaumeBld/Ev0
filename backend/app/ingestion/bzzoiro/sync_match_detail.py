@@ -130,6 +130,29 @@ async def fetch_lineups(client: Any, event_api_id: int) -> dict[str, Any] | None
         return None
 
 
+def xg_match(stats: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    """xG reel (domicile, exterieur) de /api/v2/events/{id}/stats/.
+
+    Avant le 04/12/2026, il arrivait avec la liste des matchs v1
+    (`actual_home_xg`). La liste v2 ne le porte plus : il est dans
+    `stats.home.xg.actual` -- meme valeur (Arsenal-City du 29/11 : 2.0 / 1.1).
+    """
+    bloc = (stats or {}).get("stats") or {}
+
+    def _cote(camp: str) -> float | None:
+        xg = (bloc.get(camp) or {}).get("xg")
+        return xg.get("actual") if isinstance(xg, dict) else None
+
+    return _cote("home"), _cote("away")
+
+
+def ecrire_xg_match(ev: Any, stats: dict[str, Any] | None) -> None:
+    """Recopie l'xG du match s'il est connu ; ne remplace jamais par du vide."""
+    home, away = xg_match(stats)
+    if home is not None and away is not None:
+        ev.home_xg, ev.away_xg = home, away
+
+
 async def fetch_match_stats(client: Any, event_api_id: int) -> dict[str, Any] | None:
     """Statistiques, carte des tirs, momentum et positions moyennes."""
     try:
@@ -463,22 +486,25 @@ async def sync_apres_match(
             if stats is None:
                 # L'appel a echoue : on laisse le match a null pour le retenter.
                 echecs += 1
-            elif not stats.get("shotmap"):
-                # Bzzoiro connait le match mais n'a pas de tirs -- le cas de
-                # tous les matchs anterieurs a 2025. La liste vide marque
-                # "verifie, rien a prendre" et sort le match de la file.
-                ev.shotmap = []
-                sans_tirs += 1
             else:
-                ev.shotmap = stats.get("shotmap")
-                ev.momentum = stats.get("momentum")
-                ev.average_positions = stats.get("average_positions")
+                ecrire_xg_match(ev, stats)
+                if not stats.get("shotmap"):
+                    # Bzzoiro connait le match mais n'a pas de tirs -- le cas
+                    # de tous les matchs anterieurs a 2025. La liste vide
+                    # marque "verifie, rien a prendre" et sort le match de la
+                    # file.
+                    ev.shotmap = []
+                    sans_tirs += 1
+                else:
+                    ev.shotmap = stats.get("shotmap")
+                    ev.momentum = stats.get("momentum")
+                    ev.average_positions = stats.get("average_positions")
 
-                incidents = await fetch_incidents(client, ev.api_id)
-                if incidents:
-                    ev.incidents = incidents
+                    incidents = await fetch_incidents(client, ev.api_id)
+                    if incidents:
+                        ev.incidents = incidents
 
-                traites += 1
+                    traites += 1
 
         if ev.lineups is None:
             brut = await fetch_lineups(client, ev.api_id)

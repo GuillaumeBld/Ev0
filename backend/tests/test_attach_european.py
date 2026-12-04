@@ -52,8 +52,8 @@ async def session_factory():
 def _event(home_id, home_nom, away_id, away_nom):
     return {
         "id": 1000 + home_id,
-        "home_team_obj": {"id": home_id, "name": home_nom},
-        "away_team_obj": {"id": away_id, "name": away_nom},
+        "home_team_id": home_id, "home_team": home_nom,
+        "away_team_id": away_id, "away_team": away_nom,
     }
 
 
@@ -67,7 +67,7 @@ async def test_club_deja_domestique_garde_son_championnat(session_factory):
     lui fournit des matchs, pas un engagement championnat : rien ne change."""
 
     async def _get_all(path, params=None):
-        if params["league"] == 7:
+        if params["league_id"] == 7:
             return [_event(63, "AC Milan", 999, "Qualif Only")]
         return []
 
@@ -105,7 +105,7 @@ async def test_club_qualif_uefa_seulement_est_enregistre_sans_championnat(
     et country=NULL — jamais de pays devine — et le cas doit etre consigne."""
 
     async def _get_all(path, params=None):
-        if params["league"] == 7:
+        if params["league_id"] == 7:
             return [_event(999, "Qualif Only FC", 63, "AC Milan")]
         return []
 
@@ -142,7 +142,7 @@ async def test_club_domestique_saison_perimee_nest_jamais_desengage(
     engagement perime."""
 
     async def _get_all(path, params=None):
-        if params["league"] == 83:
+        if params["league_id"] == 83:
             return [_event(999, "Qualif Only FC", 998, "Autre Qualif")]
         return []
 
@@ -189,7 +189,7 @@ async def test_qualif_only_adopte_ligne_libre_par_nom_replie(
     NULL, et le cas est consigne."""
 
     async def _get_all(path, params=None):
-        if params["league"] == 90:
+        if params["league_id"] == 90:
             return [_event(501, "Victoria SC", 502, "Other Side")]
         return []
 
@@ -235,7 +235,7 @@ async def test_qualif_only_meme_nom_replie_qu_un_domestique_nest_jamais_fusionne
     le qualif-only."""
 
     async def _get_all(path, params=None):
-        if params["league"] == 7:
+        if params["league_id"] == 7:
             return [_event(777, "Dynamo", 778, "Qualif Partner")]
         return []
 
@@ -295,9 +295,9 @@ async def test_deux_qualif_only_distincts_meme_nom_sont_tous_deux_enregistres(
     silencieuse), chacun consigne."""
 
     async def _get_all(path, params=None):
-        if params["league"] == 7:
+        if params["league_id"] == 7:
             return [_event(901, "Phoenix FC", 902, "Other One")]
-        if params["league"] == 8:
+        if params["league_id"] == 8:
             return [_event(903, "Phoenix FC", 904, "Other Two")]
         return []
 
@@ -341,7 +341,7 @@ async def test_aucun_club_ne_finit_avec_un_league_api_id_uefa(session_factory):
             83: [_event(4, "Qualif D", 5, "Qualif E")],
             90: [_event(6, "Qualif F", 7777, "Qualif G")],
         }
-        return mapping.get(params["league"], [])
+        return mapping.get(params["league_id"], [])
 
     client = MagicMock()
     client.get_all = AsyncMock(side_effect=_get_all)
@@ -370,7 +370,7 @@ async def test_country_non_nul_ssi_league_api_id_non_nul(session_factory):
     """L'invariant denormalise : country rempli ssi league_api_id l'est."""
 
     async def _get_all(path, params=None):
-        if params["league"] == 7:
+        if params["league_id"] == 7:
             return [_event(63, "AC Milan", 999, "Qualif Only FC")]
         return []
 

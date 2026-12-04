@@ -1,4 +1,10 @@
-"""Sync bzz_players from Bzzoiro API."""
+"""Sync bzz_players depuis l'API Bzzoiro v2 (/api/v2/players/).
+
+La v1 (/api/players/) est retiree depuis le 04/12/2026 (410 Gone). Memes
+identifiants de joueur et de club ; trois champs changent de nom :
+`height` -> `height_cm`, `market_value` -> `market_value_eur`, et le filtre
+`team` -> `team_id`. Pages de 200 au plus (`limit`).
+"""
 from __future__ import annotations
 
 import logging
@@ -13,6 +19,9 @@ from app.ingestion.bzzoiro.client import BzzoiroClient
 from app.models.bzzoiro import BzzPlayer
 
 logger = logging.getLogger(__name__)
+
+PLAYERS_PATH = "/api/v2/players/"
+PAGE_V2 = 200  # taille de page maximale acceptee par la v2
 
 
 def _parse_date(raw: str | None) -> date | None:
@@ -44,16 +53,17 @@ def build_player_values(row: dict[str, Any], now: datetime) -> dict[str, Any] | 
         "short_name": row.get("short_name"),
         "nationality": row.get("nationality"),
         "date_of_birth": _parse_date(row.get("date_of_birth")),
-        "height": row.get("height"),
+        "height": row.get("height_cm"),
         "jersey_number": row.get("jersey_number"),
         "position": row.get("position"),
-        "market_value": row.get("market_value"),
-        # current_team.id fait foi : c'est l'espace de /api/events/ et de
-        # /api/player-stats/?event=. api_id releve d'un autre espace et a
-        # produit des rattachements faux (Bastoni -> "Gimnastica Torrelavega").
-        "current_team_api_id": team.get("id") or team.get("api_id"),
+        "market_value": row.get("market_value_eur"),
+        # current_team.id fait foi : c'est l'espace des matchs
+        # (/api/v2/events/ home_team_id) et des stats joueur (team_id). Un
+        # ancien `api_id` relevait d'un autre espace et a produit des
+        # rattachements faux (Bastoni -> "Gimnastica Torrelavega").
+        "current_team_api_id": team.get("id") or row.get("current_team_id"),
         "current_team_name": team.get("name"),
-        "national_team_api_id": nat_team.get("id") or nat_team.get("api_id"),
+        "national_team_api_id": nat_team.get("id") or row.get("national_team_id"),
         "synced_at": now,
     }
 
@@ -62,7 +72,7 @@ async def sync_players_for_team(
     session: AsyncSession, client: BzzoiroClient, team_api_id: int
 ) -> int:
     """Charge l'effectif d'un club. Rend le nombre de joueurs ecrits."""
-    rows = await client.get_all("/api/players/", {"team": team_api_id})
+    rows = await client.get_all(PLAYERS_PATH, {"team_id": team_api_id, "limit": PAGE_V2})
     if not rows:
         return 0
 

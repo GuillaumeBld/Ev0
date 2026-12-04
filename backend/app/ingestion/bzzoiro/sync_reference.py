@@ -1,4 +1,9 @@
-"""Sync bzz_leagues and bzz_teams from Bzzoiro API."""
+"""Sync bzz_leagues and bzz_teams depuis l'API Bzzoiro v2.
+
+La v1 (/api/leagues/, /api/teams/) est retiree depuis le 04/12/2026 (410
+Gone). Memes identifiants ; la saison en cours d'une ligue est desormais un
+objet (`current_season.id`).
+"""
 from __future__ import annotations
 
 import logging
@@ -14,23 +19,24 @@ logger = logging.getLogger(__name__)
 
 
 async def sync_leagues(session: AsyncSession, client: BzzoiroClient) -> int:
-    rows = await client.get_all("/api/leagues/")
+    rows = await client.get_all("/api/v2/leagues/", {"limit": 200})
     now = datetime.now(UTC)
     count = 0
     for row in rows:
-        api_id = row.get("api_id") or row.get("id")
+        api_id = row.get("id")
         if not api_id:
             continue
+        season_id = (row.get("current_season") or {}).get("id")
         stmt = pg_insert(BzzLeague).values(
             api_id=api_id,
             name=row.get("name", ""),
             country=row.get("country"),
-            season_id=row.get("season_id"),
+            season_id=season_id,
             synced_at=now,
         ).on_conflict_do_update(
             index_elements=["api_id"],
             set_={"name": row.get("name", ""), "country": row.get("country"),
-                  "season_id": row.get("season_id"), "synced_at": now},
+                  "season_id": season_id, "synced_at": now},
         )
         await session.execute(stmt)
         count += 1
@@ -40,11 +46,11 @@ async def sync_leagues(session: AsyncSession, client: BzzoiroClient) -> int:
 
 
 async def sync_teams(session: AsyncSession, client: BzzoiroClient) -> int:
-    rows = await client.get_all("/api/teams/")
+    rows = await client.get_all("/api/v2/teams/", {"limit": 200})
     now = datetime.now(UTC)
     count = 0
     for row in rows:
-        api_id = row.get("api_id") or row.get("id")
+        api_id = row.get("id")
         if not api_id:
             continue
         stmt = pg_insert(BzzTeam).values(

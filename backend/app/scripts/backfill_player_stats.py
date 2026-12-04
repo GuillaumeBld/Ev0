@@ -7,14 +7,14 @@ Volume mesure le 21/08/2026 sur les six competitions du perimetre :
 2 042 matchs pour la saison 2024-2025, soit environ 10 200 appels pour les
 cinq saisons.
 
-L'enumeration passe par league + date_from + date_to. Le parametre season=
+L'enumeration passe par league_id + date_from + date_to. Le parametre season=
 de l'API est inoperant : ?season=2024-2025 rend 408 110 evenements remontant
 a 1930.
 
-Les identifiants d'equipe viennent de home_team_obj.id / away_team_obj.id --
-/api/events/ n'expose pas de home_team_api_id. Ces identifiants relevent du
-meme espace que canonical_teams.bzz_team_id (le PSG y vaut 114 des deux
-cotes).
+Les identifiants d'equipe viennent de home_team_id / away_team_id de
+/api/v2/events/ (la v1 /api/events/ est retiree depuis le 04/12/2026). Ils
+relevent du meme espace que canonical_teams.bzz_team_id (le PSG y vaut 114
+des deux cotes).
 
 Reprenable : les matchs deja **complets** sont ignores, une execution
 interrompue redemarre donc sans retraiter ce qui est fait.
@@ -65,6 +65,7 @@ from app.ingestion.bzzoiro.constants import (
     TARGET_LEAGUE_INTERNAL_ID_LIST,
 )
 from app.ingestion.bzzoiro.league_registry import PLAYER_STATS_LEAGUE_IDS
+from app.ingestion.bzzoiro.sync_events import EVENTS_PATH, PAGE_V2
 from app.ingestion.bzzoiro.sync_player_stats import sync_player_stats_for_event
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -133,8 +134,11 @@ async def backfill(
         date_from, date_to = season_window(season)
         for league in leagues:
             events = await client.get_all(
-                "/api/events/",
-                {"league": league, "date_from": date_from, "date_to": date_to},
+                EVENTS_PATH,
+                {
+                    "league_id": league, "date_from": date_from,
+                    "date_to": date_to, "limit": PAGE_V2,
+                },
             )
             logger.info(
                 "Saison %s / competition %s : %d matchs", season, league, len(events)
@@ -148,14 +152,11 @@ async def backfill(
                     ignores += 1
                     continue
 
-                domicile = event.get("home_team_obj") or {}
-                exterieur = event.get("away_team_obj") or {}
-
                 try:
                     lignes = await sync_player_stats_for_event(
                         session, client, event_api_id,
-                        domicile.get("id"),
-                        exterieur.get("id"),
+                        event.get("home_team_id"),
+                        event.get("away_team_id"),
                     )
                     if lignes >= LIGNES_MATCH_COMPLET:
                         complets.add(event_api_id)

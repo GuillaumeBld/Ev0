@@ -101,16 +101,16 @@ def test_compute_derived_metrics_partial_duel():
 
 # --- Ingestion par match ---------------------------------------------------
 #
-# L'endpoint accepte ?event=<id> et rend en une page les joueurs des deux
-# equipes, chacun portant son identite sous la cle "player". Les cles "team"
-# et "is_home" sont absentes : le camp se deduit en comparant player.team a
-# event.home_team.
+# /api/v2/events/{id}/player-stats/ rend en une reponse les joueurs des deux
+# equipes sous la cle "player_stats". Chaque ligne porte player_id et team_id :
+# le camp se deduit en comparant team_id aux clubs du match.
+
+SCHALKE, REAL = 500, 600
 
 
-def _ligne(player_id: int, club: str, **extra):
+def _ligne(player_id: int, club: int | None, **extra):
     base = {
-        "event": {"id": 223384, "home_team": "FC Schalke 04", "away_team": "Real Madrid"},
-        "player": {"id": player_id, "name": f"Joueur {player_id}", "team": club},
+        "player_id": player_id, "event_id": 223384, "team_id": club,
         "minutes_played": 90, "goals": 1, "goal_assist": 0,
         "expected_goals": 0.4, "expected_assists": 0.1,
         "total_shots": 2, "shots_on_target": 1,
@@ -118,6 +118,16 @@ def _ligne(player_id: int, club: str, **extra):
     }
     base.update(extra)
     return base
+
+
+def _client(rows, count=None):
+    client = MagicMock()
+    client.get_page = AsyncMock(return_value={
+        "event_id": 223384,
+        "count": len(rows) if count is None else count,
+        "player_stats": rows,
+    })
+    return client
 
 
 def _session():
@@ -138,10 +148,10 @@ def joueur_toujours_present(monkeypatch):
 
 
 def test_build_stat_values_domicile():
-    v = build_stat_values(_ligne(27598, "FC Schalke 04"), 223384, 500, True)
+    v = build_stat_values(_ligne(27598, SCHALKE), 223384, SCHALKE, True)
     assert v["player_api_id"] == 27598
     assert v["event_api_id"] == 223384
-    assert v["team_api_id"] == 500
+    assert v["team_api_id"] == SCHALKE
     assert v["is_home"] is True
     assert v["minutes_played"] == 90
     # les metriques derivees sont bien fusionnees dans la meme ligne
@@ -149,15 +159,13 @@ def test_build_stat_values_domicile():
 
 
 def test_build_stat_values_exterieur():
-    v = build_stat_values(_ligne(594, "Real Madrid"), 223384, 600, False)
-    assert v["team_api_id"] == 600
+    v = build_stat_values(_ligne(594, REAL), 223384, REAL, False)
+    assert v["team_api_id"] == REAL
     assert v["is_home"] is False
 
 
 async def test_sync_par_match_rattache_chaque_joueur_a_son_camp(joueur_toujours_present):
-    rows = [_ligne(27598, "FC Schalke 04"), _ligne(594, "Real Madrid")]
-    client = MagicMock()
-    client.get_all = AsyncMock(return_value=rows)
+    client = _client([_ligne(27598, SCHALKE), _ligne(594, REAL)])
 
     ecrites = []
     session = _session()
@@ -169,35 +177,32 @@ async def test_sync_par_match_rattache_chaque_joueur_a_son_camp(joueur_toujours_
 
     count = await sync_player_stats_for_event(
         session, client, event_api_id=223384,
-        home_team_api_id=500, away_team_api_id=600,
+        home_team_api_id=SCHALKE, away_team_api_id=REAL,
     )
 
     assert count == 2
-    client.get_all.assert_called_once_with("/api/player-stats/", {"event": 223384})
+    client.get_page.assert_called_once_with("/api/v2/events/223384/player-stats/")
     par_joueur = {p["player_api_id"]: p for p in ecrites}
     assert par_joueur[27598]["is_home"] is True
-    assert par_joueur[27598]["team_api_id"] == 500
+    assert par_joueur[27598]["team_api_id"] == SCHALKE
     assert par_joueur[594]["is_home"] is False
-    assert par_joueur[594]["team_api_id"] == 600
+    assert par_joueur[594]["team_api_id"] == REAL
 
 
 async def test_sync_par_match_ignore_une_ligne_sans_identite(joueur_toujours_present):
-    rows = [_ligne(27598, "FC Schalke 04"), {"event": {"id": 223384}, "minutes_played": 12}]
-    client = MagicMock()
-    client.get_all = AsyncMock(return_value=rows)
+    client = _client([_ligne(27598, SCHALKE), {"event_id": 223384, "minutes_played": 12}])
 
     count = await sync_player_stats_for_event(
         _session(), client, event_api_id=223384,
-        home_team_api_id=500, away_team_api_id=600,
+        home_team_api_id=SCHALKE, away_team_api_id=REAL,
     )
     assert count == 1
 
 
 async def test_sync_par_match_club_inconnu_laisse_le_camp_vide(joueur_toujours_present):
-    """Un club ne correspondant a aucun camp ne se voit pas attribuer au hasard."""
-    rows = [_ligne(999, "Club Fantome")]
-    client = MagicMock()
-    client.get_all = AsyncMock(return_value=rows)
+    """Un club ne correspondant a aucun camp : pas de camp invente, mais le
+    club donne par la source est garde tel quel."""
+    client = _client([_ligne(999, 777)])
 
     ecrites = []
     session = _session()
@@ -209,25 +214,37 @@ async def test_sync_par_match_club_inconnu_laisse_le_camp_vide(joueur_toujours_p
 
     count = await sync_player_stats_for_event(
         session, client, event_api_id=223384,
-        home_team_api_id=500, away_team_api_id=600,
+        home_team_api_id=SCHALKE, away_team_api_id=REAL,
     )
     assert count == 1
     assert ecrites[0]["is_home"] is None
-    assert ecrites[0]["team_api_id"] is None
+    assert ecrites[0]["team_api_id"] == 777
     # le reste des statistiques est conserve
     assert ecrites[0]["minutes_played"] == 90
 
 
 async def test_sync_par_match_sans_stats_n_ecrit_rien():
-    client = MagicMock()
-    client.get_all = AsyncMock(return_value=[])
+    client = _client([])
     session = _session()
 
     count = await sync_player_stats_for_event(
         session, client, event_api_id=999,
-        home_team_api_id=500, away_team_api_id=600,
+        home_team_api_id=SCHALKE, away_team_api_id=REAL,
     )
     assert count == 0
+    session.commit.assert_not_called()
+
+
+async def test_sync_par_match_reponse_tronquee_leve(joueur_toujours_present):
+    """Moins de lignes que annonce : on ne prend pas une feuille incomplete."""
+    client = _client([_ligne(27598, SCHALKE)], count=44)
+    session = _session()
+
+    with pytest.raises(RuntimeError, match="44 lignes annoncees"):
+        await sync_player_stats_for_event(
+            session, client, event_api_id=223384,
+            home_team_api_id=SCHALKE, away_team_api_id=REAL,
+        )
     session.commit.assert_not_called()
 
 
@@ -239,14 +256,13 @@ async def test_sync_par_match_cree_le_joueur_manquant():
         crees.append(player["id"])
         return player["id"]
 
-    client = MagicMock()
-    client.get_all = AsyncMock(return_value=[_ligne(27598, "FC Schalke 04")])
+    client = _client([_ligne(27598, SCHALKE)])
 
     import unittest.mock as um
     with um.patch.object(mod, "ensure_player_exists", _stub):
         await sync_player_stats_for_event(
             _session(), client, event_api_id=223384,
-            home_team_api_id=500, away_team_api_id=600,
+            home_team_api_id=SCHALKE, away_team_api_id=REAL,
         )
 
     assert crees == [27598]

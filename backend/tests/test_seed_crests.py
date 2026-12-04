@@ -229,8 +229,8 @@ async def test_rebuild_preserve_crest_url_preexistant(session_factory):
     def _event(home_id, home_nom, away_id, away_nom):
         return {
             "id": 1000 + home_id,
-            "home_team_obj": {"id": home_id, "name": home_nom},
-            "away_team_obj": {"id": away_id, "name": away_nom},
+            "home_team_id": home_id, "home_team": home_nom,
+            "away_team_id": away_id, "away_team": away_nom,
         }
 
     async def _get_all(path, params=None):
