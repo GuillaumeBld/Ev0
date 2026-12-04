@@ -20,8 +20,8 @@ from app.scripts.rebuild_team_registry import (
 def _event(home_id, home_nom, away_id, away_nom):
     return {
         "id": 1000 + home_id,
-        "home_team_obj": {"id": home_id, "name": home_nom},
-        "away_team_obj": {"id": away_id, "name": away_nom},
+        "home_team_id": home_id, "home_team": home_nom,
+        "away_team_id": away_id, "away_team": away_nom,
     }
 
 
@@ -77,7 +77,7 @@ async def test_enumeration_par_fenetre_de_dates_jamais_par_season():
     await enumerer_engages(client, 6, "2026-2027")
 
     params = client.get_all.call_args.args[1]
-    assert params["league"] == 6
+    assert params["league_id"] == 6
     assert params["date_from"] == "2026-08-01"
     assert params["date_to"] == "2027-08-01"
     assert "season" not in params
@@ -101,10 +101,10 @@ async def test_ecart_d_effectif_interrompt_sans_rien_ecrire():
 async def test_un_club_engage_dans_deux_championnats_est_refuse():
     """L'invariant : un club appartient a exactement un championnat."""
     async def _get_all(path, params=None):
-        n = EFFECTIFS_STRICTS[params["league"]]
+        n = EFFECTIFS_STRICTS[params["league_id"]]
         evs = _events_pour(n)
         # Le club 1 apparait dans toutes les competitions.
-        evs[0]["home_team_obj"] = {"id": 1, "name": "Club 1"}
+        evs[0].update(home_team_id=1, home_team="Club 1")
         return evs
 
     client = MagicMock()
@@ -127,7 +127,7 @@ async def test_reconstruction_nominale():
         base += 100
 
     async def _get_all(path, params=None):
-        lid = params["league"]
+        lid = params["league_id"]
         return _events_pour(EFFECTIFS_STRICTS[lid], decalages[lid])
 
     client = MagicMock()

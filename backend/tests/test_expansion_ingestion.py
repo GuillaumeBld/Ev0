@@ -80,16 +80,14 @@ class FakeBzzClient:
         params = dict(params or {})
         self.calls.append((path, params))
 
-        if path == "/api/events/":
-            if params.get("league") == EREDIVISIE_ID:
+        if path == "/api/v2/events/":
+            if params.get("league_id") == EREDIVISIE_ID:
                 return [
                     {
                         "id": EVENT_API_ID,
-                        "league": {"id": EREDIVISIE_ID, "api_id": EREDIVISIE_ID},
-                        "home_team_obj": {"id": AJAX_API_ID, "api_id": AJAX_API_ID, "name": "Ajax"},
-                        "away_team_obj": {
-                            "id": FEYENOORD_API_ID, "api_id": FEYENOORD_API_ID, "name": "Feyenoord",
-                        },
+                        "league_id": EREDIVISIE_ID,
+                        "home_team_id": AJAX_API_ID, "home_team": "Ajax",
+                        "away_team_id": FEYENOORD_API_ID, "away_team": "Feyenoord",
                         "event_date": self._event_date_iso,
                         "status": "finished",
                         "home_score": 2,
@@ -98,31 +96,30 @@ class FakeBzzClient:
                 ]
             return []
 
-        if path == "/api/player-stats/":
-            if params.get("event") == EVENT_API_ID:
-                event_ctx = {"id": EVENT_API_ID, "home_team": "Ajax", "away_team": "Feyenoord"}
-                return [
-                    {
-                        "event": event_ctx,
-                        "player": {"id": 7001, "name": "Joueur Ajax", "team": "Ajax"},
-                        "minutes_played": 90, "goals": 1, "goal_assist": 0,
-                        "expected_goals": 0.5, "expected_assists": 0.1,
-                        "total_shots": 3, "shots_on_target": 2,
-                        "total_pass": 40, "accurate_pass": 32,
-                        "rating": 7.5,
-                    },
-                    {
-                        "event": event_ctx,
-                        "player": {"id": 7002, "name": "Joueur Feyenoord", "team": "Feyenoord"},
-                        "minutes_played": 90, "goals": 0, "goal_assist": 1,
-                        "expected_goals": 0.2, "expected_assists": 0.3,
-                        "total_shots": 1, "shots_on_target": 0,
-                        "total_pass": 35, "accurate_pass": 28,
-                        "rating": 6.8,
-                    },
-                ]
-            return []
+        raise AssertionError(f"chemin inattendu dans le faux client: {path} {params}")
 
+    async def get_page(self, path: str, params: dict | None = None):
+        self.calls.append((path, dict(params or {})))
+        if path == f"/api/v2/events/{EVENT_API_ID}/player-stats/":
+            lignes = [
+                {
+                    "player_id": 7001, "team_id": AJAX_API_ID,
+                    "minutes_played": 90, "goals": 1, "goal_assist": 0,
+                    "expected_goals": 0.5, "expected_assists": 0.1,
+                    "total_shots": 3, "shots_on_target": 2,
+                    "total_pass": 40, "accurate_pass": 32,
+                    "rating": 7.5,
+                },
+                {
+                    "player_id": 7002, "team_id": FEYENOORD_API_ID,
+                    "minutes_played": 90, "goals": 0, "goal_assist": 1,
+                    "expected_goals": 0.2, "expected_assists": 0.3,
+                    "total_shots": 1, "shots_on_target": 0,
+                    "total_pass": 35, "accurate_pass": 28,
+                    "rating": 6.8,
+                },
+            ]
+            return {"event_id": EVENT_API_ID, "count": len(lignes), "player_stats": lignes}
         raise AssertionError(f"chemin inattendu dans le faux client: {path} {params}")
 
 
@@ -219,5 +216,5 @@ async def test_chainage_events_stats_match_puis_season_stats_pour_ligue_hors_big
 
     # Le faux client ne doit jamais avoir ete appele pour une competition
     # hors de ce qu'on lui a explicitement demande.
-    event_calls = [c for c in client.calls if c[0] == "/api/events/"]
-    assert all(c[1].get("league") == EREDIVISIE_ID for c in event_calls)
+    event_calls = [c for c in client.calls if c[0] == "/api/v2/events/"]
+    assert all(c[1].get("league_id") == EREDIVISIE_ID for c in event_calls)

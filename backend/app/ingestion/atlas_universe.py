@@ -33,7 +33,7 @@ import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, UTC
-from typing import Any, Iterable
+from typing import Any, AsyncIterator, Iterable
 
 import httpx
 from sqlalchemy import func, select, text, update
@@ -725,20 +725,51 @@ def fetch_portal_rosters(http: httpx.Client) -> dict[str, list[dict[str, str]]]:
 
 
 # Champs lus par `build_player_values` et `build_directories` : on ne garde
-# que ceux-là (230 000 fiches en mémoire).
+# que ceux-là (240 000 fiches en mémoire). Noms de la v2 (/api/v2/players/).
 _BZZ_FIELDS = (
-    "id", "api_id", "name", "short_name", "date_of_birth", "nationality", "position",
-    "height", "jersey_number", "market_value", "current_team", "national_team",
+    "id", "name", "short_name", "date_of_birth", "nationality", "position",
+    "height_cm", "jersey_number", "market_value_eur", "current_team", "national_team",
+    "current_team_id", "national_team_id",
 )
 
 
+async def _pages_v2(client: Any, path: str) -> AsyncIterator[list[dict[str, Any]]]:
+    """Parcourt une liste v2 page par page (200 lignes, lien `next`)."""
+    from urllib.parse import urlparse
+
+    url: str | None = path
+    params: dict[str, Any] | None = {"limit": 200}
+    while url:
+        data = await client.get_page(url, params)
+        yield data.get("results") or []
+        nxt = data.get("next")
+        if not nxt:
+            return
+        parsed = urlparse(nxt)
+        url, params = f"{parsed.path}?{parsed.query}", None
+
+
 async def fetch_all_bzz_players(client: Any) -> list[dict[str, Any]]:
-    """Toutes les fiches /api/players/ (pagination complète, ~2 300 pages)."""
+    """Toutes les fiches joueurs Bzzoiro (~1 200 pages de 200).
+
+    Depuis la v2 (04/12/2026), le club et la sélection d'une fiche
+    (`current_team`, `national_team`) n'ont plus de pays. `build_directories`
+    s'en sert pour rapprocher et créer les clubs : on le recopie depuis
+    l'annuaire des équipes (/api/v2/teams/, ~50 pages).
+    """
+    pays: dict[int, str] = {}
+    async for page in _pages_v2(client, "/api/v2/teams/"):
+        for t in page:
+            if t.get("id") and t.get("country"):
+                pays[t["id"]] = t["country"]
+
     rows: list[dict[str, Any]] = []
-    page = 1
-    while True:
-        data = await client.get_page("/api/players/", {"page": page})
-        rows.extend({k: r.get(k) for k in _BZZ_FIELDS} for r in data.get("results") or [])
-        if not data.get("next"):
-            return rows
-        page += 1
+    async for page in _pages_v2(client, "/api/v2/players/"):
+        for r in page:
+            row = {k: r.get(k) for k in _BZZ_FIELDS}
+            for cle in ("current_team", "national_team"):
+                equipe = row.get(cle)
+                if isinstance(equipe, dict) and equipe.get("id") and not equipe.get("country"):
+                    row[cle] = {**equipe, "country": pays.get(equipe["id"])}
+            rows.append(row)
+    return rows

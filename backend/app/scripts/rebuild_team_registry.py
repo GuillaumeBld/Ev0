@@ -1,8 +1,9 @@
 """Reconstruit le referentiel des equipes sur l'identifiant qui fait foi.
 
 Bzzoiro expose ses equipes sous plusieurs espaces d'identifiants. Un seul
-fonctionne partout — celui de /api/events/ (home_team_obj.id), qui sert aussi
-a /api/players/?team= et a /api/player-stats/?event=. Verifie le 22/08/2026 :
+fonctionne partout — celui des matchs (/api/v2/events/ home_team_id), qui
+sert aussi a /api/v2/players/?team_id= et aux stats joueur par match (la v1
+est retiree depuis le 04/12/2026). Verifie le 22/08/2026 :
 63 = AC Milan, 77 = Inter, 62 = Napoli, 203 = Coventry City.
 
 La base stockait un autre espace, herite : d'ou 6 clubs reconnus sur 20 en
@@ -25,6 +26,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ingestion.bzzoiro.league_registry import EXTERNAL_LEAGUE_BASE as PORTAL_LEAGUE_BASE, LEAGUE_REGISTRY
+from app.ingestion.bzzoiro.sync_events import EVENTS_PATH, PAGE_V2
 from app.ingestion.ps3838.anchor import _fold
 from app.services.season_service import current_season, season_end, season_start
 
@@ -109,21 +111,22 @@ async def enumerer_engages(
     coupure est nette (voir `ecarter_barragistes`).
     """
     events = await client.get_all(
-        "/api/events/",
+        EVENTS_PATH,
         {
-            "league": league_api_id,
+            "league_id": league_api_id,
             "date_from": season_start(season).isoformat(),
             "date_to": season_end(season).isoformat(),
+            "limit": PAGE_V2,
         },
     )
     engages: dict[int, str] = {}
     matchs: dict[int, int] = {}
     for e in events:
-        for cle in ("home_team_obj", "away_team_obj"):
-            obj = e.get(cle) or {}
-            if obj.get("id"):
-                engages[obj["id"]] = obj.get("name") or ""
-                matchs[obj["id"]] = matchs.get(obj["id"], 0) + 1
+        for camp in ("home", "away"):
+            club = e.get(f"{camp}_team_id")
+            if club:
+                engages[club] = e.get(f"{camp}_team") or ""
+                matchs[club] = matchs.get(club, 0) + 1
     if attendu is not None and len(engages) > attendu:
         filtres = ecarter_barragistes(engages, matchs, attendu)
         if filtres is not None:

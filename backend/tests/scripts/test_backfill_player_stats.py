@@ -23,8 +23,8 @@ def _event(event_id: int, status: str = "finished"):
     return {
         "id": event_id,
         "status": status,
-        "home_team_obj": {"id": 102},
-        "away_team_obj": {"id": 114},
+        "home_team_id": 102,
+        "away_team_id": 114,
     }
 
 
@@ -56,7 +56,7 @@ async def test_enumeration_par_fenetre_de_dates_jamais_par_season():
     await backfill(_session(), client, seasons=["2024-2025"], leagues=[6])
 
     appels_events = [
-        c for c in client.get_all.call_args_list if c.args[0] == "/api/events/"
+        c for c in client.get_all.call_args_list if c.args[0] == "/api/v2/events/"
     ]
     assert appels_events, "aucune enumeration d'evenements"
     for appel in appels_events:
@@ -64,7 +64,7 @@ async def test_enumeration_par_fenetre_de_dates_jamais_par_season():
         assert "season" not in params
         assert params["date_from"] == "2024-07-01"
         assert params["date_to"] == "2025-06-30"
-        assert params["league"] == 6
+        assert params["league_id"] == 6
 
 
 async def test_saute_les_matchs_deja_complets():
@@ -72,11 +72,13 @@ async def test_saute_les_matchs_deja_complets():
     client = MagicMock()
 
     async def _get_all(path, params=None):
-        if path == "/api/events/":
+        if path == "/api/v2/events/":
             return [_event(111), _event(222)]
         return []
 
     client.get_all = AsyncMock(side_effect=_get_all)
+    # Stats joueur v2 : une reponse par match, vide ici.
+    client.get_page = AsyncMock(return_value={"count": 0, "player_stats": []})
 
     traites, ignores = await backfill(
         _session(complets=[111]), client, seasons=["2024-2025"], leagues=[6],
@@ -96,11 +98,13 @@ async def test_retraite_un_match_partiel():
     client = MagicMock()
 
     async def _get_all(path, params=None):
-        if path == "/api/events/":
+        if path == "/api/v2/events/":
             return [_event(111)]
         return []
 
     client.get_all = AsyncMock(side_effect=_get_all)
+    # Stats joueur v2 : une reponse par match, vide ici.
+    client.get_page = AsyncMock(return_value={"count": 0, "player_stats": []})
 
     # 111 porte des lignes, mais pas assez pour etre complet : il n'apparait
     # donc pas dans l'ensemble rendu par _events_complets.
@@ -132,11 +136,13 @@ async def test_ignore_les_matchs_non_termines():
     client = MagicMock()
 
     async def _get_all(path, params=None):
-        if path == "/api/events/":
+        if path == "/api/v2/events/":
             return [_event(111, status="notstarted"), _event(222)]
         return []
 
     client.get_all = AsyncMock(side_effect=_get_all)
+    # Stats joueur v2 : une reponse par match, vide ici.
+    client.get_page = AsyncMock(return_value={"count": 0, "player_stats": []})
 
     traites, _ = await backfill(
         _session(), client, seasons=["2024-2025"], leagues=[6],
@@ -145,17 +151,19 @@ async def test_ignore_les_matchs_non_termines():
 
 
 async def test_passe_les_identifiants_d_equipe_du_bon_espace():
-    """/api/events/ n'expose pas home_team_api_id mais home_team_obj.id."""
+    """/api/v2/events/ porte home_team_id / away_team_id."""
     vus = []
 
     async def _get_all(path, params=None):
-        if path == "/api/events/":
+        if path == "/api/v2/events/":
             return [_event(333)]
         vus.append(params)
         return []
 
     client = MagicMock()
     client.get_all = AsyncMock(side_effect=_get_all)
+    # Stats joueur v2 : une reponse par match, vide ici.
+    client.get_page = AsyncMock(return_value={"count": 0, "player_stats": []})
 
     import app.ingestion.bzzoiro.sync_player_stats as ingestion
     appels = []
@@ -186,7 +194,7 @@ async def test_parcourt_toutes_les_saisons_et_competitions():
     )
 
     appels_events = [
-        c for c in client.get_all.call_args_list if c.args[0] == "/api/events/"
+        c for c in client.get_all.call_args_list if c.args[0] == "/api/v2/events/"
     ]
     assert len(appels_events) == 4
 

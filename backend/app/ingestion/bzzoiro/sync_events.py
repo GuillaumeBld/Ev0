@@ -1,4 +1,16 @@
-"""Sync bzz_events — matches with scores, odds, lineups, shotmap, momentum, xG."""
+"""Sync bzz_events — calendrier, statut et score des matchs (API Bzzoiro v2).
+
+Bzzoiro a retire son API v1 le 04/12/2026 vers 6 h 15 (Paris) : /api/events/
+repond 410 Gone. La v2 (/api/v2/events/) garde les memes identifiants de
+match, de championnat et de club, mais :
+  - les cles sont a plat (`id`, `league_id`, `home_team_id`, `away_team_id`) ;
+  - le filtre de championnat s'appelle `league_id` (un parametre inconnu
+    rend 400) ;
+  - la liste ne porte plus ni xG, ni cotes, ni tirs, ni compos. Ces blocs
+    viennent des endpoints par match (`sync_match_detail`), qui les ecrivent
+    dans les memes colonnes. La synchro du calendrier ne doit donc JAMAIS les
+    ecraser : elle ne met a jour que les champs qu'elle lit.
+"""
 from __future__ import annotations
 
 import logging
@@ -16,18 +28,45 @@ from app.services.season_service import current_season, season_start
 
 logger = logging.getLogger(__name__)
 
+EVENTS_PATH = "/api/v2/events/"
+# Taille de page maximale acceptee par la v2 (50 par defaut) : 4 fois moins d'appels.
+PAGE_V2 = 200
+
+# Champs de la liste v2 recopies tels quels dans bzz_events.
+_CHAMPS_DIRECTS = (
+    "event_date", "status", "period", "current_minute", "round_number",
+    "home_score", "away_score", "home_score_ht", "away_score_ht",
+)
+
 # Sentinelle de la reconciliation (voir `_reconcilier`). Si une fenetre rend
 # moins que cette part de ce qu'on a en base, on ne supprime rien : une source
 # partiellement muette ne doit jamais pouvoir vider le calendrier.
 PART_MINIMALE_RENDUE = 0.5
 
 
-def _extract_odds(event: dict[str, Any]) -> tuple[dict | None, dict | None, dict | None]:
-    odds = event.get("odds") or {}
-    odds_1x2 = odds.get("1x2") or odds.get("home_draw_away")
-    odds_ou = odds.get("over_under") or odds.get("totals")
-    odds_btts = odds.get("btts") or odds.get("both_teams_to_score")
-    return odds_1x2, odds_ou, odds_btts
+def valeurs_match(row: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+    """Ligne bzz_events tiree d'un match de /api/v2/events/. None sans identifiant.
+
+    Seuls les champs que porte la liste sont rendus : l'upsert ne touche pas
+    aux xG, tirs, incidents et compos ecrits par `sync_match_detail`.
+    """
+    api_id = row.get("id")
+    if not api_id:
+        return None
+    event_date_raw = row.get("event_date")
+    values: dict[str, Any] = {
+        "api_id": api_id,
+        "league_api_id": row.get("league_id"),
+        "home_team_api_id": row.get("home_team_id"),
+        "away_team_api_id": row.get("away_team_id"),
+        **{k: row.get(k) for k in _CHAMPS_DIRECTS},
+        "synced_at": now,
+    }
+    values["event_date"] = (
+        datetime.fromisoformat(event_date_raw.replace("Z", "+00:00"))
+        if event_date_raw else None
+    )
+    return values
 
 
 async def _reconcilier(
@@ -111,7 +150,7 @@ async def sync_events(
     Args:
         days_back: How many past days to fetch (ignored if full_season=True).
         days_forward: How many future days to fetch.
-        league_internal_ids: Bzzoiro internal IDs to pass as ?league= filter.
+        league_internal_ids: Bzzoiro league ids passed as ?league_id= filter.
                              Defaults to all 6 target leagues.
                              NOTE: these are internal_ids, NOT api_ids.
         full_season: If True, fetches the entire current season from its start date
@@ -135,8 +174,11 @@ async def sync_events(
     all_rows: list[dict] = []
     for internal_id in league_internal_ids:
         league_rows = await client.get_all(
-            "/api/events/",
-            params={"date_from": date_from, "date_to": date_to, "league": internal_id},
+            EVENTS_PATH,
+            params={
+                "date_from": date_from, "date_to": date_to,
+                "league_id": internal_id, "limit": PAGE_V2,
+            },
         )
         logger.info("  League internal_id=%d: %d events fetched", internal_id, len(league_rows))
         all_rows.extend(league_rows)
@@ -145,45 +187,11 @@ async def sync_events(
     api_ids_rendus: set[int] = set()
     leagues_rendues: set[int] = set()
     for row in all_rows:
-        api_id = row.get("api_id") or row.get("id")
-        if not api_id:
+        values = valeurs_match(row, now)
+        if values is None:
             logger.warning("Skipping event row without id: %s", list(row.keys()))
             continue
-        league = row.get("league") or {}
-        home_team = row.get("home_team_obj") or {}
-        away_team = row.get("away_team_obj") or {}
-        odds_1x2, odds_ou, odds_btts = _extract_odds(row)
-        event_date_raw = row.get("event_date")
-        event_date = (
-            datetime.fromisoformat(event_date_raw.replace("Z", "+00:00"))
-            if event_date_raw else None
-        )
-        values = {
-            "api_id": api_id,
-            "league_api_id": league.get("api_id") or league.get("id"),
-            "home_team_api_id": home_team.get("api_id") or home_team.get("id"),
-            "away_team_api_id": away_team.get("api_id") or away_team.get("id"),
-            "event_date": event_date,
-            "status": row.get("status"),
-            "period": row.get("period"),
-            "current_minute": row.get("current_minute"),
-            "round_number": row.get("round_number"),
-            "home_score": row.get("home_score"),
-            "away_score": row.get("away_score"),
-            "home_score_ht": row.get("home_score_ht"),
-            "away_score_ht": row.get("away_score_ht"),
-            "home_xg": row["actual_home_xg"] if "actual_home_xg" in row else row.get("home_xg"),
-            "away_xg": row["actual_away_xg"] if "actual_away_xg" in row else row.get("away_xg"),
-            "shotmap": row.get("shotmap"),
-            "incidents": row.get("incidents"),
-            "momentum": row.get("momentum"),
-            "average_positions": row.get("average_positions"),
-            "lineups": row.get("lineups"),
-            "odds_1x2": odds_1x2,
-            "odds_over_under": odds_ou,
-            "odds_btts": odds_btts,
-            "synced_at": now,
-        }
+        api_id = values["api_id"]
         stmt = pg_insert(BzzEvent).values(**values).on_conflict_do_update(
             index_elements=["api_id"],
             set_={k: v for k, v in values.items() if k != "api_id"},

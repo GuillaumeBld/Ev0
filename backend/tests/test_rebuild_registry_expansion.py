@@ -60,8 +60,8 @@ async def session_factory():
 def _event(home_id, home_nom, away_id, away_nom):
     return {
         "id": 1000 + home_id,
-        "home_team_obj": {"id": home_id, "name": home_nom},
-        "away_team_obj": {"id": away_id, "name": away_nom},
+        "home_team_id": home_id, "home_team": home_nom,
+        "away_team_id": away_id, "away_team": away_nom,
     }
 
 
@@ -94,7 +94,7 @@ def _client_nominal():
     decalages = {lid: i * 1000 for i, lid in enumerate(EFFECTIFS_STRICTS)}
 
     async def _get_all(path, params=None):
-        lid = params["league"]
+        lid = params["league_id"]
         return _events_pour(EFFECTIFS_STRICTS[lid], decalages[lid])
 
     client = MagicMock()
@@ -216,7 +216,7 @@ async def test_ecart_de_compte_sur_une_ligue_n_ecrit_pas_cette_ligue_mais_les_au
     decalages = {lid: i * 1000 for i, lid in enumerate(EFFECTIFS_STRICTS)}
 
     async def _get_all(path, params=None):
-        lid = params["league"]
+        lid = params["league_id"]
         n = EFFECTIFS_STRICTS[lid]
         if lid == 6:
             n -= 1  # Ligue 1 : un club manquant.
@@ -260,7 +260,7 @@ async def test_ecart_de_compte_sur_une_ligue_n_ecrit_pas_cette_ligue_mais_les_au
 
 async def test_aucun_championnat_conforme_interrompt_sans_rien_ecrire(session_factory):
     async def _get_all(path, params=None):
-        return _events_pour(EFFECTIFS_STRICTS[params["league"]] - 1, params["league"] * 1000)
+        return _events_pour(EFFECTIFS_STRICTS[params["league_id"]] - 1, params["league_id"] * 1000)
 
     client = MagicMock()
     client.get_all = AsyncMock(side_effect=_get_all)
@@ -277,11 +277,11 @@ async def test_club_engage_dans_deux_championnats_ecarte_les_deux(session_factor
     premiere, deuxieme = leagues[0], leagues[1]
 
     async def _get_all(path, params=None):
-        lid = params["league"]
+        lid = params["league_id"]
         evs = _events_pour(EFFECTIFS_STRICTS[lid], decalages[lid])
         if lid == deuxieme:
             # Le club 1 (engage dans `premiere`, decalage 0) reapparait ici.
-            evs[0]["home_team_obj"] = {"id": decalages[premiere] + 1, "name": "Club double"}
+            evs[0].update(home_team_id=decalages[premiere] + 1, home_team="Club double")
         return evs
 
     client = MagicMock()
@@ -320,7 +320,7 @@ async def test_rebuild_scope_league_ids_segments_only_subset(session_factory):
         assert comptes == {lid: EFFECTIFS_STRICTS[lid] for lid in subset}
 
         # Le client n'a jamais ete interroge pour une ligue hors subset.
-        appels = [c.args[1]["league"] for c in client.get_all.await_args_list]
+        appels = [c.args[1]["league_id"] for c in client.get_all.await_args_list]
         assert set(appels) == set(subset)
         assert hors_subset not in appels
 
@@ -379,7 +379,7 @@ async def test_rebuild_scope_league_ids_ecart_affecte_seulement_le_subset(sessio
     pays_hors_subset = LEAGUE_REGISTRY[hors_subset].country
 
     async def _get_all(path, params=None):
-        lid = params["league"]
+        lid = params["league_id"]
         n = EFFECTIFS_STRICTS[lid]
         if lid == ligue_en_defaut:
             n -= 1  # un club manquant, uniquement sur cette ligue du subset.
@@ -406,7 +406,7 @@ async def test_rebuild_scope_league_ids_ecart_affecte_seulement_le_subset(sessio
 
         # Le client n'a jamais ete interroge pour la ligue hors subset : un
         # ecart dans le subset n'a pas declenche d'enumeration hors scope.
-        appels = [c.args[1]["league"] for c in client.get_all.await_args_list]
+        appels = [c.args[1]["league_id"] for c in client.get_all.await_args_list]
         assert hors_subset not in appels
 
         # L'engagement hors subset reste intact.
@@ -429,11 +429,11 @@ class _FakeEventsClient:
         self.engages = engages
 
     async def get_all(self, path, params):
-        teams = self.engages[params["league"]]
+        teams = self.engages[params["league_id"]]
         ids = list(teams)
         return [
-            {"home_team_obj": {"id": ids[i], "name": teams[ids[i]]},
-             "away_team_obj": {"id": ids[i + 1], "name": teams[ids[i + 1]]}}
+            {"home_team_id": ids[i], "home_team": teams[ids[i]],
+             "away_team_id": ids[i + 1], "away_team": teams[ids[i + 1]]}
             for i in range(0, len(ids) - 1, 2)
         ]
 

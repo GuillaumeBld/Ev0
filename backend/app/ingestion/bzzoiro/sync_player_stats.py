@@ -1,23 +1,18 @@
-"""Ingestion des statistiques joueur par match depuis Bzzoiro.
+"""Ingestion des statistiques joueur par match depuis Bzzoiro (API v2).
 
-L'endpoint /api/player-stats/ accepte un filtre ``event=<api_id>`` qui rend
-en une seule page l'integralite des joueurs des deux equipes (44 lignes
-observees le 21/08/2026), chacune portant l'identite du joueur sous la cle
-``player``.
+Une requete par match : /api/v2/events/{id}/player-stats/ rend en une seule
+reponse tous les joueurs des deux equipes, sous la cle ``player_stats``.
 
-C'est la voie retenue : une requete par match au lieu d'une par joueur.
-L'ancienne approche par joueur demandait environ 30 000 requetes pour couvrir
-une saison et n'aboutissait jamais, d'ou une couverture bloquee a 16 % des
-joueurs.
-
-Correspondance des identifiants : ``player.id`` de la reponse vaut
-``bzz_players.api_id``, et non ``internal_id`` ni ``bzz_players.id``.
-
-Les cles ``team`` et ``is_home`` sont absentes de la reponse -- c'est pourquoi
-l'ancien code, qui lisait ``row["team"]``, laissait ces deux colonnes a NULL
-sur 1 133 341 lignes sur 1 135 494. Le camp se deduit desormais en comparant
-``player.team`` a ``event.home_team`` : les deux chaines proviennent de la
-meme reponse et se comparent donc sans ambiguite.
+Avant le 04/12/2026, on lisait /api/player-stats/?event= (v1, retiree ce
+jour-la : 410 Gone). La v2 garde les memes identifiants et les memes noms de
+statistiques, avec deux simplifications :
+  - ``player_id`` vaut ``bzz_players.api_id`` (Donnarumma = 843 des deux
+    cotes) ;
+  - ``team_id`` donne le club directement. On ne deduit plus le camp en
+    comparant des noms de club : ``is_home`` = ``team_id`` egal a celui du
+    club a domicile du match.
+La reponse ne porte plus le nom du joueur : un joueur inconnu est cree sous
+"Joueur <id>", et la synchro des effectifs le renomme.
 """
 from __future__ import annotations
 
@@ -108,9 +103,8 @@ def build_stat_values(
     is_home: bool | None,
 ) -> dict[str, Any]:
     """Construit la ligne a inserer dans bzz_player_match_stats."""
-    player = row.get("player") or {}
     return {
-        "player_api_id": player.get("id"),
+        "player_api_id": row.get("player_id"),
         "event_api_id": event_api_id,
         "team_api_id": team_api_id,
         "is_home": is_home,
@@ -192,31 +186,36 @@ async def sync_player_stats_for_event(
     """
     from app.models.bzzoiro import BzzPlayerMatchStat
 
-    rows = await client.get_all("/api/player-stats/", {"event": event_api_id})
+    data = await client.get_page(f"/api/v2/events/{event_api_id}/player-stats/")
+    rows = data.get("player_stats") or []
+    annonce = data.get("count")
+    if isinstance(annonce, int) and annonce != len(rows):
+        raise RuntimeError(
+            f"player-stats match {event_api_id} : {annonce} lignes annoncees, "
+            f"{len(rows)} recues"
+        )
     if not rows:
         return 0
 
     count = 0
     for row in rows:
-        player = row.get("player") or {}
-        if not player.get("id"):
+        player_id = row.get("player_id")
+        if not player_id:
             continue
 
-        event = row.get("event") or {}
-        club = player.get("team")
-
-        if club is not None and club == event.get("home_team"):
-            is_home, team_api_id = True, home_team_api_id
-        elif club is not None and club == event.get("away_team"):
-            is_home, team_api_id = False, away_team_api_id
+        club = row.get("team_id")
+        if club is not None and club == home_team_api_id:
+            is_home = True
+        elif club is not None and club == away_team_api_id:
+            is_home = False
         else:
             # Club ne correspondant a aucun camp : on ne devine pas. Le reste
             # des statistiques reste exploitable.
-            is_home, team_api_id = None, None
+            is_home = None
 
-        await ensure_player_exists(session, player)
+        await ensure_player_exists(session, {"id": player_id})
 
-        values = build_stat_values(row, event_api_id, team_api_id, is_home)
+        values = build_stat_values(row, event_api_id, club, is_home)
         stmt = pg_insert(BzzPlayerMatchStat).values(**values).on_conflict_do_update(
             index_elements=["player_api_id", "event_api_id"],
             set_={
