@@ -4,7 +4,12 @@ version = "0.1.0"
 description = "Ev0 - Prematch Value Engine"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.109.0",
+    # Version figee : le 04/12/2026, une reconstruction de l'image a tire
+    # fastapi 0.165.1 (+ starlette 1.10) et l'API renvoyait 500 partout
+    # (TypeError dans la telemetrie native de fastapi). 0.131.0 / 0.52.1 =
+    # versions de uv.lock, celles des tests.
+    "fastapi==0.131.0",
+    "starlette==0.52.1",
     "uvicorn[standard]>=0.27.0",
     "sqlalchemy>=2.0.0",
     "psycopg2-binary>=2.9.0",
