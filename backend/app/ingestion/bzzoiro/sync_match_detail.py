@@ -11,7 +11,11 @@ L'API v2 les fournit toutes. Deux regimes, dictes par la nature de la donnee :
 - AVANT match, seules les compos evoluent. Bzzoiro publie une compo
   "predicted" un a deux jours avant (mesure : Real Madrid-Real Sociedad a
   J-23h, Barcelone-Athletic a J-47h), puis la passe a "confirmed" peu avant le
-  coup d'envoi.
+  coup d'envoi. ATTENTION : "confirmed" arrive vers H-3, AVANT la vraie
+  officielle, et Bzzoiro la corrige ensuite (mesure du 04/12 : 66 compos
+  "confirmed" sur 172 avaient au moins un titulaire faux, ex. Inter-Genoa
+  sans Bisseck ni Spence). Une compo "confirmed" reste donc suivie jusqu'au
+  coup d'envoi, avec un dernier controle apres.
 - APRES match, tout devient definitif : tirs, momentum, positions moyennes,
   incidents, et la compo officielle. On interroge une fois, et on n'y
   revient plus.
@@ -48,6 +52,15 @@ LEAGUES_FICHE_MATCH: list[int] = [
 # points de controle, puis une veille serree quand l'officielle va paraitre.
 CONTROLES_INTERMEDIAIRES = (timedelta(hours=24), timedelta(hours=6))
 VEILLE_SERREE = timedelta(minutes=90)
+# Compo "confirmed" deja en base : reverifiee toutes les 10 min dans la veille
+# serree (pas 5) -- ~9 requetes par match au lieu de 18, sur ~136 matchs/jour.
+PAS_OFFICIELLE = timedelta(minutes=10)
+# Dernier controle apres le coup d'envoi : le onze reellement aligne (un
+# forfait a l'echauffement corrige encore la compo). Une seule requete.
+CONTROLE_FINAL = timedelta(minutes=30)
+# Matchs commences depuis moins de 6 h restent dans la boucle, le temps du
+# controle final.
+FENETRE_APRES = timedelta(hours=6)
 # Match encore sans aucune compo chez Bzzoiro : une requete toutes les 3 h
 # (hors veille serree) au lieu d'une toutes les 5 min. Depuis l'ouverture a
 # tous les championnats du calendrier (~60 matchs/jour), 5 min vaudraient
@@ -181,37 +194,52 @@ async def doit_interroger(
 ) -> bool:
     """Faut-il interroger l'API pour ce match, maintenant ?
 
-    - compo officielle en base -> non, elle ne changera plus ;
-    - aucune compo -> oui, on cherche la probable ;
-    - probable en base -> une requete a H-24, une a H-6, puis veille serree
-      dans les 90 dernieres minutes.
+    - aucune compo -> oui, on cherche la probable (toutes les 3 h, puis a
+      chaque passage dans les 90 dernieres minutes) ;
+    - probable en base -> une requete a H-24, une a H-6 ;
+    - dans les 90 dernieres minutes -> a chaque passage ; MEME si une compo
+      "confirmed" est deja en base (toutes les 10 min) : Bzzoiro la publie
+      vers H-3 et la corrige jusqu'au coup d'envoi ;
+    - apres le coup d'envoi -> une derniere requete a +30 min, puis plus rien.
 
     Les deux controles intermediaires rattrapent une compo revisee entre-temps
     (blessure a l'entrainement) sans payer deux jours de veille.
     """
+    from app.ingestion.lineup_resolver import MANUAL_TYPES
     from app.models.lineups import TeamLineup
 
     lignes = (await session.execute(
         select(TeamLineup.lineup_type, TeamLineup.updated_at)
         .where(TeamLineup.fixture_id == fixture_id)
     )).all()
-
-    if any(t == "official" for t, _ in lignes):
-        return False
+    # Seules les compos captees chez Bzzoiro comptent : une compo enregistree
+    # a la main ne dit rien de ce que Bzzoiro publie.
+    lignes = [(t, u) for t, u in lignes if t not in MANUAL_TYPES]
+    derniere = max((u for _, u in lignes if u is not None), default=None)
     if not lignes:
-        if coup_envoi is None or coup_envoi - maintenant <= VEILLE_SERREE:
-            return True
-        return derniere_sans_compo is None or maintenant - derniere_sans_compo >= PAS_SANS_COMPO
+        derniere = derniere_sans_compo
+
     if coup_envoi is None:
         # Sans coup d'envoi connu, mieux vaut une requete de trop qu'une compo
         # manquee.
         return True
 
     reste = coup_envoi - maintenant
+    if reste <= timedelta(0):
+        # Match commence : un seul controle final, a +30 min.
+        if -reste < CONTROLE_FINAL:
+            return False
+        return derniere is None or derniere < coup_envoi + CONTROLE_FINAL
     if reste <= VEILLE_SERREE:
+        if any(t == "official" for t, _ in lignes) and derniere is not None:
+            return maintenant - derniere >= PAS_OFFICIELLE
         return True
 
-    derniere = max((u for _, u in lignes if u is not None), default=None)
+    if not lignes:
+        return derniere_sans_compo is None or maintenant - derniere_sans_compo >= PAS_SANS_COMPO
+    if any(t == "official" for t, _ in lignes):
+        # "confirmed" capte tot : on attend la veille serree pour la reverifier.
+        return False
     if derniere is None:
         return True
 
@@ -282,6 +310,25 @@ async def ecrire_compos(
         )).scalar_one_or_none()
 
         if existante is not None:
+            anciens = (await session.execute(
+                select(TeamLineupPlayer.player_api_id, TeamLineupPlayer.is_starter)
+                .where(TeamLineupPlayer.lineup_id == existante.id)
+            )).all()
+            nouveaux = {(_entier(j.get("id")), True) for j in titulaires} | {
+                (_entier(j.get("id")), False) for j in bloc.get("substitutes") or []
+            }
+            if {(a, b) for a, b in anciens} == nouveaux:
+                # Meme compo : on note seulement qu'elle a ete reverifiee.
+                existante.lineup_status = statut
+                existante.published_at = publie
+                existante.updated_at = datetime.now(UTC)
+                ecrites += 1
+                continue
+            if type_compo == "official":
+                logger.info(
+                    "compo officielle corrigee par Bzzoiro : %s (match %s)",
+                    nom_equipe, fixture_id,
+                )
             await session.delete(existante)
             await session.flush()
 
@@ -342,7 +389,8 @@ async def sync_avant_match(
         select(BzzEvent, Fixture)
         .join(Fixture, Fixture.external_id == func.concat("bzz_", BzzEvent.api_id))
         .where(
-            BzzEvent.event_date > maintenant,
+            # Matchs commences depuis moins de 6 h : controle final du onze.
+            BzzEvent.event_date > maintenant - FENETRE_APRES,
             BzzEvent.event_date <= maintenant + timedelta(hours=heures),
         )
     )).all()

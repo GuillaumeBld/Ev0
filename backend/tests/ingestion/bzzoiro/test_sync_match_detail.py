@@ -145,11 +145,52 @@ async def test_sans_compo_veille_serree_avant_le_coup_d_envoi():
     assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_5min) is True
 
 
-async def test_n_interroge_plus_une_fois_l_officielle_connue():
-    """Elle ne changera plus : inutile d'y revenir."""
+async def test_officielle_reverifiee_jusqu_au_coup_d_envoi():
+    """Bzzoiro publie "confirmed" vers H-3 puis la corrige (Inter-Genoa du
+    01/12 : Bisseck et Spence absents de la premiere version). Dans les 90
+    dernieres minutes, on la redemande a chaque passage."""
     ko = MAINTENANT + timedelta(minutes=30)
+    il_y_a_10min = MAINTENANT - timedelta(minutes=10)
+    assert await doit_interroger(_session_compos([("official", il_y_a_10min)]), 7, ko, MAINTENANT) is True
+    # Toutes les 10 min, pas a chaque passage de 5 min.
+    il_y_a_5min = MAINTENANT - timedelta(minutes=5)
+    assert await doit_interroger(_session_compos([("official", il_y_a_5min)]), 7, ko, MAINTENANT) is False
+
+
+async def test_officielle_captee_tot_attend_la_veille_serree():
+    """Captee a H-3 : pas de requete avant les 90 dernieres minutes."""
+    ko = MAINTENANT + timedelta(hours=3)
     session = _session_compos([("official", MAINTENANT)])
     assert await doit_interroger(session, 7, ko, MAINTENANT) is False
+
+
+async def test_pendant_le_match_on_n_interroge_pas():
+    ko = MAINTENANT - timedelta(minutes=10)
+    session = _session_compos([("official", ko - timedelta(minutes=5))])
+    assert await doit_interroger(session, 7, ko, MAINTENANT) is False
+
+
+async def test_controle_final_une_seule_fois_apres_le_coup_d_envoi():
+    """Le onze reellement aligne : une requete a +30 min, pas une de plus."""
+    ko = MAINTENANT - timedelta(minutes=40)
+    avant = _session_compos([("official", ko - timedelta(minutes=5))])
+    assert await doit_interroger(avant, 7, ko, MAINTENANT) is True
+    apres = _session_compos([("official", ko + timedelta(minutes=35))])
+    assert await doit_interroger(apres, 7, ko, MAINTENANT) is False
+
+
+async def test_controle_final_sans_compo_une_seule_fois():
+    ko = MAINTENANT - timedelta(minutes=40)
+    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, None) is True
+    deja = ko + timedelta(minutes=35)
+    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, deja) is False
+
+
+async def test_ta_compo_ne_compte_pas_comme_capture_bzzoiro():
+    """Une compo enregistree a la main ne dit rien de ce que publie Bzzoiro."""
+    ko = MAINTENANT + timedelta(hours=40)
+    session = _session_compos([("probable_manual", MAINTENANT)])
+    assert await doit_interroger(session, 7, ko, MAINTENANT) is True
 
 
 async def test_probable_captee_suspend_la_veille():
@@ -242,6 +283,45 @@ async def test_ne_supprime_jamais_une_compo_d_un_autre_type():
     )
 
     session.delete.assert_not_called()
+
+
+async def test_compo_inchangee_n_est_pas_reecrite():
+    """Redemandee toutes les 5 min : on ne recree la compo que si un joueur
+    change, sinon on note seulement l'heure du controle."""
+    from types import SimpleNamespace
+
+    session = _session()
+    existante = SimpleNamespace(id=1, lineup_status="confirmed", published_at=None, updated_at=None)
+    r1 = MagicMock()
+    r1.scalar_one_or_none.return_value = existante
+    r2 = MagicMock()
+    r2.all.return_value = [(823, True), (999, False)]
+    session.execute = AsyncMock(side_effect=[r1, r2])
+
+    n = await ecrire_compos(session, 7, {"home": "Fulham"}, _reponse_compos("confirmed"))
+
+    assert n == 1
+    session.delete.assert_not_called()
+    session.add.assert_not_called()
+    assert existante.updated_at is not None
+
+
+async def test_compo_corrigee_est_remplacee():
+    from types import SimpleNamespace
+
+    session = _session()
+    existante = SimpleNamespace(id=1, lineup_status="confirmed", published_at=None, updated_at=None)
+    r1 = MagicMock()
+    r1.scalar_one_or_none.return_value = existante
+    r2 = MagicMock()
+    r2.all.return_value = [(555, True), (999, False)]  # ancien titulaire 555
+    session.execute = AsyncMock(side_effect=[r1, r2])
+
+    await ecrire_compos(session, 7, {"home": "Fulham"}, _reponse_compos("confirmed"))
+
+    session.delete.assert_called_once_with(existante)
+    joueurs = [c.args[0] for c in session.add.call_args_list if hasattr(c.args[0], "player_name")]
+    assert [j.player_api_id for j in joueurs] == [823, 999]
 
 
 async def test_compo_absente_n_ecrit_rien():
