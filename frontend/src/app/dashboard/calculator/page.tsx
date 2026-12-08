@@ -231,6 +231,52 @@ function CalculatorInner() {
     }
   }, [selectedId])
 
+  // Rafraîchissement des compos autour du coup d'envoi (3 h avant → 45 min après), toutes les
+  // 2 min : l'officielle sort environ 1 h avant et Bzzoiro la corrige parfois jusqu'au coup
+  // d'envoi. Une page ouverte avant l'annonce restait sinon sur la probable.
+  // Une équipe dont tu as modifié les titulaires sans enregistrer n'est jamais écrasée.
+  const etatCompos = useRef({ choice, starters, savedStarters })
+  etatCompos.current = { choice, starters, savedStarters }
+  const kickoffRef = useRef<string | null>(null)
+  kickoffRef.current = fixtures.find((f) => f.id === selectedId)?.kickoff_utc ?? null
+  useEffect(() => {
+    if (!ready || selectedId == null) return
+    const id = selectedId
+    const t = setInterval(() => {
+      const ko = kickoffRef.current ? new Date(kickoffRef.current).getTime() : null
+      if (ko == null) return
+      const reste = ko - Date.now()
+      if (reste > 3 * 3_600_000 || reste < -45 * 60_000) return
+      getFixtureLineups(id)
+        .then((lu) => {
+          if (selectedIdRef.current !== id) return
+          const { choice: ch, starters: st, savedStarters: sv } = etatCompos.current
+          const nouvelles: PerSide<FixtureTeamLineup | null> = { home: lu.home, away: lu.away }
+          const majStarters = { ...st }
+          const majSaved = { ...sv }
+          const majMode: Partial<PerSide<TeamMode>> = {}
+          for (const side of ['home', 'away'] as Side[]) {
+            if (keyOf(st[side]) !== sv[side]) continue // modifiée à la main : on n'y touche pas
+            const cible = ch[side]
+              ? toutesLesCompos(nouvelles[side]).find((c) => c.lineup_type === ch[side])
+              : nouvelles[side]
+            const ids = cible?.starter_ids ?? []
+            if (ids.length < MIN_STARTERS || keyOf(ids) === sv[side]) continue
+            majStarters[side] = ids
+            majSaved[side] = keyOf(ids)
+            majMode[side] = 'xi'
+          }
+          setLineups(nouvelles)
+          setLineupFailed(false)
+          setStarters(majStarters)
+          setSavedStarters(majSaved)
+          if (Object.keys(majMode).length) setMode((cur) => ({ ...cur, ...majMode }))
+        })
+        .catch(() => {})
+    }, 120_000)
+    return () => clearInterval(t)
+  }, [ready, selectedId])
+
   // Calcul : à chaque changement de mode ou de titulaires (légère temporisation entre deux clics).
   // Le seuil compte les mêmes titulaires que le compteur « N / 10 » : ceux présents dans l'effectif.
   // Les identifiants inconnus restent envoyés pour que l'API les signale.

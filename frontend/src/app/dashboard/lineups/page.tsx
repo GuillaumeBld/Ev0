@@ -2,7 +2,7 @@
 
 // Tableau des compos : tous les matchs des 3 prochains jours avec l'état de leur compo
 // (officielle, probable Bzzoiro, la tienne, aucune). Par défaut, les officielles sorties.
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import clsx from "clsx"
 import {
@@ -52,7 +52,7 @@ function fold(t: string): string {
 const PILL: Record<string, { label: string; cls: string }> = {
   official: { label: "Officielle", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
   probable_manual: { label: "La tienne", cls: "bg-orange-500/15 text-orange-300 border-orange-500/30" },
-  bzzoiro: { label: "Probable", cls: "bg-sky-500/10 text-sky-300 border-sky-500/25" },
+  bzzoiro: { label: "Probable · à confirmer", cls: "bg-sky-500/10 text-sky-300 border-sky-500/25" },
   probable_statshub: { label: "Probable", cls: "bg-sky-500/10 text-sky-300 border-sky-500/25" },
 }
 
@@ -83,6 +83,15 @@ export default function LineupsBoardPage() {
   const [openId, setOpenId] = useState<number | null>(null)
   const [full, setFull] = useState<Record<number, FullLineups | "error">>({})
   const [now, setNow] = useState(() => Date.now())
+  const openIdRef = useRef<number | null>(null)
+  openIdRef.current = openId
+
+  const fetchDetail = useCallback((id: number) => {
+    fetch(`/api/v1/lineups/fixture/${id}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((d) => setFull((cur) => ({ ...cur, [id]: { home: d.home, away: d.away } })))
+      .catch(() => setFull((cur) => ({ ...cur, [id]: "error" })))
+  }, [])
 
   const load = useCallback(() => {
     const today = dayKey(new Date().toISOString())
@@ -105,12 +114,14 @@ export default function LineupsBoardPage() {
         setError(null)
         setUpdatedAt(new Date())
         setNow(Date.now())
-        // Une officielle a pu sortir depuis l'ouverture : on rafraîchit le détail déplié.
+        // Une officielle a pu sortir ou être corrigée depuis l'ouverture : on vide le cache
+        // et on recharge tout de suite le match déplié (sinon il resterait vide).
         setFull({})
+        if (openIdRef.current != null) fetchDetail(openIdRef.current)
       })
       .catch(() => setError("Compos indisponibles (erreur de chargement)."))
       .finally(() => setLoaded(true))
-  }, [])
+  }, [fetchDetail])
 
   useEffect(() => {
     load()
@@ -160,12 +171,7 @@ export default function LineupsBoardPage() {
   const toggle = (id: number) => {
     const next = openId === id ? null : id
     setOpenId(next)
-    if (next != null && !full[next]) {
-      fetch(`/api/v1/lineups/fixture/${next}`)
-        .then((r) => (r.ok ? r.json() : Promise.reject()))
-        .then((d) => setFull((cur) => ({ ...cur, [next]: { home: d.home, away: d.away } })))
-        .catch(() => setFull((cur) => ({ ...cur, [next]: "error" })))
-    }
+    if (next != null && !full[next]) fetchDetail(next)
   }
 
   const FILTERS: [Filter, string][] = [
