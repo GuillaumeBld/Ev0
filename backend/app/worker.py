@@ -38,7 +38,11 @@ from app.ingestion.bzzoiro.sync_reference import sync_leagues, sync_teams
 from app.ingestion.bzzoiro.sync_bzzoiro_odds import sync_bzzoiro_odds
 from app.ingestion.bzzoiro.sync_bzzoiro_lineups import sync_bzzoiro_lineups
 from app.ingestion.bzzoiro.resolve_lineup_slots import resoudre_compos
-from app.ingestion.bzzoiro.sync_match_detail import sync_apres_match, sync_avant_match
+from app.ingestion.bzzoiro.sync_match_detail import (
+    sync_apres_match,
+    sync_avant_match,
+    sync_xg_apres_match,
+)
 from app.ingestion.bzzoiro.sync_incidents import sync_incidents
 from app.ingestion.bzzoiro.sync_wc_squads import sync_wc_squads
 from app.ingestion.bzzoiro.constants import (
@@ -1774,6 +1778,16 @@ async def job_sync_donnees_apres_match() -> None:
             await sync_apres_match(session, client)
     except Exception as exc:
         logger.error("Echec des donnees d'apres match : %s", exc, exc_info=True)
+
+    # xG du match, tous championnats (la liste v2 ne le porte plus). File a
+    # part : un echec de la fiche match ne doit pas priver les autres ligues.
+    try:
+        async with async_session() as session, BzzoiroClient(
+            settings.bzzoiro_api_key
+        ) as client:
+            await sync_xg_apres_match(session, client)
+    except Exception as exc:
+        logger.error("Echec de l'xG d'apres match : %s", exc, exc_info=True)
 
     # Resolution a part : une panne de l'API Bzzoiro ne doit pas empecher de
     # resoudre les compos deja recuperees, qui ne demandent que la base.

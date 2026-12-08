@@ -136,3 +136,57 @@ async def test_annuaire_atlas_recupere_le_pays_des_clubs():
     clubs, nations = build_directories(rows)
     assert clubs[16] == ("Brentford", "England")
     assert nations[466] == ("Scotland", "Scotland")
+
+
+# --- xG d'apres-match, tous championnats ------------------------------------
+
+def _session_avec(evenements):
+    session = MagicMock()
+    resultat = MagicMock()
+    resultat.scalars.return_value.all.return_value = evenements
+    session.execute = AsyncMock(return_value=resultat)
+    session.commit = AsyncMock()
+    return session
+
+
+def _stats(home, away):
+    return {"stats": {"home": {"xg": {"actual": home}}, "away": {"xg": {"actual": away}}}}
+
+
+@pytest.mark.asyncio
+async def test_sync_xg_apres_match_ecrit_l_xg_de_tout_championnat():
+    from app.ingestion.bzzoiro.sync_match_detail import sync_xg_apres_match
+
+    portugal = SimpleNamespace(api_id=603205, home_xg=None, away_xg=None)
+    sans_xg = SimpleNamespace(api_id=655387, home_xg=None, away_xg=None)
+    en_panne = SimpleNamespace(api_id=1, home_xg=None, away_xg=None)
+    session = _session_avec([portugal, sans_xg, en_panne])
+    client = MagicMock()
+
+    async def get_page(path):
+        if "/603205/" in path:
+            return _stats(1.0, 0.56)
+        if "/655387/" in path:
+            return _stats(None, None)
+        raise RuntimeError("503")
+
+    client.get_page = AsyncMock(side_effect=get_page)
+
+    assert await sync_xg_apres_match(session, client) == (1, 1, 1)
+    assert (portugal.home_xg, portugal.away_xg) == (1.0, 0.56)
+    assert sans_xg.home_xg is None and en_panne.home_xg is None
+    client.get_page.assert_any_await("/api/v2/events/603205/stats/")
+    session.commit.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sync_xg_apres_match_ne_filtre_pas_par_championnat():
+    """La file couvre tous les championnats ; seule la date la borne."""
+    from app.ingestion.bzzoiro.sync_match_detail import sync_xg_apres_match
+
+    session = _session_avec([])
+    await sync_xg_apres_match(session, MagicMock())
+    sql = str(session.execute.await_args.args[0]).split("WHERE", 1)[1]
+    assert "league_api_id" not in sql
+    assert "home_xg IS NULL" in sql
+    assert "event_date >=" in sql
