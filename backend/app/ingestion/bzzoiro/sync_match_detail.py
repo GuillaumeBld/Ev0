@@ -450,6 +450,60 @@ async def sync_avant_match(
     return interroges, ecrites
 
 
+# xG d'apres-match, tous championnats : un match termine reste dans la file
+# tant qu'il n'a pas son xG, pendant 3 jours (Bzzoiro le publie parfois
+# quelques heures apres le coup de sifflet). Au-dela, ~12 % des matchs n'en
+# auront jamais (petits championnats) : on cesse de les reinterroger.
+FENETRE_XG = timedelta(days=3)
+
+
+async def sync_xg_apres_match(
+    session: AsyncSession,
+    client: Any,
+    depuis: datetime | None = None,
+    limite: int | None = None,
+) -> tuple[int, int, int]:
+    """xG du match pour TOUS les matchs termines sans xG. Rend (ecrits, absents, echecs).
+
+    La liste v1 portait l'xG de chaque match ; la v2 ne le donne que dans
+    `/api/v2/events/{id}/stats/`. `sync_apres_match` ne couvre que les cinq
+    championnats de la fiche match : cette file couvre tous les autres.
+    `depuis` elargit la fenetre (rattrapage d'une saison).
+    """
+    from app.models.bzzoiro import BzzEvent
+
+    borne = depuis or (datetime.now(UTC) - FENETRE_XG)
+    requete = select(BzzEvent).where(
+        BzzEvent.status == "finished",
+        BzzEvent.home_xg.is_(None),
+        BzzEvent.event_date >= borne,
+    ).order_by(BzzEvent.event_date.desc())
+    if limite:
+        requete = requete.limit(limite)
+    evenements = (await session.execute(requete)).scalars().all()
+
+    ecrits = absents = echecs = 0
+    for i, ev in enumerate(evenements, 1):
+        stats = await fetch_match_stats(client, ev.api_id)
+        if stats is None:
+            echecs += 1
+            continue
+        ecrire_xg_match(ev, stats)
+        if ev.home_xg is None:
+            absents += 1
+        else:
+            ecrits += 1
+        if i % 200 == 0:
+            await session.commit()
+
+    await session.commit()
+    logger.info(
+        "xG apres match : %d ecrits / %d sans xG chez Bzzoiro / %d echecs",
+        ecrits, absents, echecs,
+    )
+    return ecrits, absents, echecs
+
+
 async def sync_apres_match(
     session: AsyncSession, client: Any, limite: int = 200
 ) -> tuple[int, int]:
