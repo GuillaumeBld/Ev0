@@ -1739,8 +1739,8 @@ async def job_sync_compos_avant_match() -> None:
     """Toutes les 5 min : suit les compos des matchs a venir.
 
     Bzzoiro publie une compo probable un a deux jours avant, puis l'officielle
-    peu avant le coup d'envoi. La regle d'interrogation limite la veille a une
-    vingtaine de requetes par match : voir doit_interroger.
+    peu avant le coup d'envoi. Une requete par heure, puis a chaque passage
+    dans les 90 dernieres minutes : voir doit_interroger.
     """
     if not settings.bzzoiro_api_key:
         return
@@ -1788,6 +1788,16 @@ async def job_sync_donnees_apres_match() -> None:
             await sync_xg_apres_match(session, client)
     except Exception as exc:
         logger.error("Echec de l'xG d'apres match : %s", exc, exc_info=True)
+
+    # Controle des compos officielles contre le onze reellement aligne : une
+    # erreur part en alerte Telegram, personne n'a a verifier a la main.
+    try:
+        from app.ingestion.bzzoiro.audit_compos import auditer_compos_officielles
+
+        async with async_session() as session:
+            await auditer_compos_officielles(session)
+    except Exception as exc:
+        logger.error("Echec du controle des compos officielles : %s", exc, exc_info=True)
 
     # Resolution a part : une panne de l'API Bzzoiro ne doit pas empecher de
     # resoudre les compos deja recuperees, qui ne demandent que la base.

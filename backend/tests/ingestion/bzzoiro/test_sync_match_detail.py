@@ -112,6 +112,19 @@ def test_type_de_compo_suit_le_statut():
     assert type_de_compo(_reponse_compos("predicted")) == "bzzoiro"
 
 
+def test_confirmed_trop_tot_reste_probable():
+    """08/12 : Barca-City "officielle" a 18 h 48 UTC pour un coup d'envoi a
+    20 h, remplacee a 19 h 03 apres l'annonce UEFA. Avant H-65, un
+    "confirmed" n'est pas une officielle."""
+    ko = MAINTENANT + timedelta(minutes=72)
+    assert type_de_compo(_reponse_compos("confirmed"), ko, MAINTENANT) == "bzzoiro"
+    ko = MAINTENANT + timedelta(minutes=60)
+    assert type_de_compo(_reponse_compos("confirmed"), ko, MAINTENANT) == "official"
+    ko = MAINTENANT - timedelta(minutes=30)
+    assert type_de_compo(_reponse_compos("confirmed"), ko, MAINTENANT) == "official"
+    assert type_de_compo(_reponse_compos("predicted"), ko, MAINTENANT) == "bzzoiro"
+
+
 # --- Regle d'interrogation -------------------------------------------------
 
 
@@ -129,14 +142,14 @@ async def test_interroge_quand_aucune_compo():
     assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT) is True
 
 
-async def test_sans_compo_une_requete_toutes_les_3_h():
-    """Tous championnats suivis : un match sans compo ne doit pas couter une
-    requete toutes les 5 min pendant 3 jours."""
+async def test_sans_compo_une_requete_par_heure():
+    """Hors veille serree, une requete par heure : abonnement illimite, mais
+    rien ne bouge chez Bzzoiro toutes les 5 min deux jours avant."""
     ko = MAINTENANT + timedelta(hours=40)
+    il_y_a_30min = MAINTENANT - timedelta(minutes=30)
     il_y_a_1h = MAINTENANT - timedelta(hours=1)
-    il_y_a_3h = MAINTENANT - timedelta(hours=3)
-    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_1h) is False
-    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_3h) is True
+    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_30min) is False
+    assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_1h) is True
 
 
 async def test_sans_compo_veille_serree_avant_le_coup_d_envoi():
@@ -145,23 +158,33 @@ async def test_sans_compo_veille_serree_avant_le_coup_d_envoi():
     assert await doit_interroger(_session_compos([]), 7, ko, MAINTENANT, il_y_a_5min) is True
 
 
-async def test_officielle_reverifiee_jusqu_au_coup_d_envoi():
-    """Bzzoiro publie "confirmed" vers H-3 puis la corrige (Inter-Genoa du
-    01/12 : Bisseck et Spence absents de la premiere version). Dans les 90
-    dernieres minutes, on la redemande a chaque passage."""
+async def test_officielle_redemandee_a_chaque_passage_jusqu_au_coup_d_envoi():
+    """Bzzoiro corrige ses officielles jusqu'a 26 min avant le coup d'envoi
+    (45 corrections du 04 au 08/12) : plus de pause de 10 min."""
     ko = MAINTENANT + timedelta(minutes=30)
-    il_y_a_10min = MAINTENANT - timedelta(minutes=10)
-    assert await doit_interroger(_session_compos([("official", il_y_a_10min)]), 7, ko, MAINTENANT) is True
-    # Toutes les 10 min, pas a chaque passage de 5 min.
     il_y_a_5min = MAINTENANT - timedelta(minutes=5)
-    assert await doit_interroger(_session_compos([("official", il_y_a_5min)]), 7, ko, MAINTENANT) is False
+    assert await doit_interroger(_session_compos([("official", il_y_a_5min)]), 7, ko, MAINTENANT) is True
 
 
-async def test_officielle_captee_tot_attend_la_veille_serree():
-    """Captee a H-3 : pas de requete avant les 90 dernieres minutes."""
-    ko = MAINTENANT + timedelta(hours=3)
-    session = _session_compos([("official", MAINTENANT)])
-    assert await doit_interroger(session, 7, ko, MAINTENANT) is False
+async def test_probable_relue_toutes_les_heures():
+    """La probable Bzzoiro bouge jusqu'a la veille : relue chaque heure, et
+    non plus seulement a H-24 et H-6 (C1 du 09/12 : 10 compos sur 16
+    perimees)."""
+    ko = MAINTENANT + timedelta(hours=40)
+    recente = MAINTENANT - timedelta(minutes=40)
+    ancienne = MAINTENANT - timedelta(minutes=61)
+    assert await doit_interroger(_session_compos([("bzzoiro", recente)]), 7, ko, MAINTENANT) is False
+    assert await doit_interroger(_session_compos([("bzzoiro", ancienne)]), 7, ko, MAINTENANT) is True
+
+
+async def test_reponse_vide_compte_comme_requete():
+    """Bzzoiro ne rend plus rien alors qu'une probable est en base : la
+    memoire du worker evite une requete a chaque passage."""
+    ko = MAINTENANT + timedelta(hours=40)
+    vieille = MAINTENANT - timedelta(hours=5)
+    vide_recente = MAINTENANT - timedelta(minutes=10)
+    session = _session_compos([("bzzoiro", vieille)])
+    assert await doit_interroger(session, 7, ko, MAINTENANT, vide_recente) is False
 
 
 async def test_pendant_le_match_on_n_interroge_pas():
@@ -191,30 +214,6 @@ async def test_ta_compo_ne_compte_pas_comme_capture_bzzoiro():
     ko = MAINTENANT + timedelta(hours=40)
     session = _session_compos([("probable_manual", MAINTENANT)])
     assert await doit_interroger(session, 7, ko, MAINTENANT) is True
-
-
-async def test_probable_captee_suspend_la_veille():
-    """Deux jours de requetes pour rien : on s'arrete apres la probable."""
-    ko = MAINTENANT + timedelta(hours=40)
-    session = _session_compos([("bzzoiro", MAINTENANT)])
-    assert await doit_interroger(session, 7, ko, MAINTENANT) is False
-
-
-async def test_controle_a_h_moins_24():
-    """Une requete en entrant sous 24 h, pas une de plus."""
-    ko = MAINTENANT + timedelta(hours=20)
-    avant = ko - timedelta(hours=30)
-    assert await doit_interroger(_session_compos([("bzzoiro", avant)]), 7, ko, MAINTENANT) is True
-    dedans = ko - timedelta(hours=22)
-    assert await doit_interroger(_session_compos([("bzzoiro", dedans)]), 7, ko, MAINTENANT) is False
-
-
-async def test_controle_a_h_moins_6():
-    ko = MAINTENANT + timedelta(hours=5)
-    avant = ko - timedelta(hours=20)
-    assert await doit_interroger(_session_compos([("bzzoiro", avant)]), 7, ko, MAINTENANT) is True
-    dedans = ko - timedelta(hours=5, minutes=30)
-    assert await doit_interroger(_session_compos([("bzzoiro", dedans)]), 7, ko, MAINTENANT) is False
 
 
 async def test_veille_serree_dans_les_90_dernieres_minutes():
@@ -304,6 +303,9 @@ async def test_compo_inchangee_n_est_pas_reecrite():
     session.delete.assert_not_called()
     session.add.assert_not_called()
     assert existante.updated_at is not None
+    # L'heure de publication est celle de la premiere capture : elle ne suit
+    # pas le updated_at de Bzzoiro, qui bouge a chaque consultation.
+    assert existante.published_at is None
 
 
 async def test_compo_corrigee_est_remplacee():
@@ -322,6 +324,22 @@ async def test_compo_corrigee_est_remplacee():
     session.delete.assert_called_once_with(existante)
     joueurs = [c.args[0] for c in session.add.call_args_list if hasattr(c.args[0], "player_name")]
     assert [j.player_api_id for j in joueurs] == [823, 999]
+
+
+async def test_confirmed_precoce_ecrit_une_probable_datee_de_la_capture():
+    """Un "confirmed" a H-72 est range en probable ; l'heure de publication
+    est celle ou on l'a vu, pas le updated_at de Bzzoiro."""
+    session = _session()
+    vide = MagicMock()
+    vide.scalar_one_or_none.return_value = None
+    session.execute = AsyncMock(return_value=vide)
+    ko = datetime.now(UTC) + timedelta(minutes=72)
+
+    await ecrire_compos(session, 7, {"home": "Fulham"}, _reponse_compos("confirmed"), ko)
+
+    compo = next(c.args[0] for c in session.add.call_args_list if hasattr(c.args[0], "lineup_type"))
+    assert compo.lineup_type == "bzzoiro"
+    assert compo.published_at > datetime(2026, 12, 1, tzinfo=UTC)
 
 
 async def test_compo_absente_n_ecrit_rien():

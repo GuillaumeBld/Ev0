@@ -49,7 +49,7 @@ function origineCompo(c: Compo): { texte: string; ton: string } {
     case 'official':
       return { texte: 'Compo officielle', ton: 'text-emerald-400' }
     case 'bzzoiro':
-      return { texte: 'Compo probable', ton: 'text-amber-400' }
+      return { texte: 'Compo probable · à confirmer', ton: 'text-amber-400' }
     case 'probable_manual':
       return { texte: 'Compo saisie à la main', ton: 'text-blue-400' }
     case 'last_known':

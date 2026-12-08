@@ -47,25 +47,33 @@ LEAGUES_FICHE_MATCH: list[int] = [
     v for k, v in TARGET_LEAGUE_INTERNAL_IDS.items() if k != "champions_league"
 ]
 
-# Rythme de veille sur un match a venir, une fois la compo probable captee.
-# Interroger toutes les 5 minutes pendant deux jours ne rapporte rien : deux
-# points de controle, puis une veille serree quand l'officielle va paraitre.
-CONTROLES_INTERMEDIAIRES = (timedelta(hours=24), timedelta(hours=6))
+# Rythme de veille (revu le 08/12/2026, abonnement Bzzoiro illimite).
+#
+# Hors veille serree : la probable Bzzoiro bouge jusqu'a la veille du match
+# (blessure a l'entrainement, conference de presse). La relire seulement a
+# H-24 et H-6 laissait affichee une prevision perimee (C1 du 09/12 : 10 compos
+# d'equipe sur 16 differaient de la derniere prevision Bzzoiro). Une relecture
+# par heure.
+PAS_HORS_VEILLE = timedelta(hours=1)
+# Veille serree : une requete a chaque passage du job (5 min), MEME quand une
+# officielle est deja en base -- Bzzoiro la corrige jusqu'a 26 min avant le
+# coup d'envoi (45 corrections du 04 au 08/12).
 VEILLE_SERREE = timedelta(minutes=90)
-# Compo "confirmed" deja en base : reverifiee toutes les 10 min dans la veille
-# serree (pas 5) -- ~9 requetes par match au lieu de 18, sur ~136 matchs/jour.
-PAS_OFFICIELLE = timedelta(minutes=10)
+# Bzzoiro passe parfois sa compo a "confirmed" AVANT l'annonce reelle, avec un
+# contenu encore provisoire (08/12 : Barca-City, Bayern, Naples, Roma,
+# Man United "officielles" a 18 h 48 UTC, remplacees a 19 h 03 apres
+# l'annonce UEFA de 19 h). Les clubs publient leur onze une heure avant le
+# coup d'envoi : un "confirmed" plus precoce reste classe probable.
+SEUIL_OFFICIELLE = timedelta(minutes=65)
 # Dernier controle apres le coup d'envoi : le onze reellement aligne (un
 # forfait a l'echauffement corrige encore la compo). Une seule requete.
 CONTROLE_FINAL = timedelta(minutes=30)
 # Matchs commences depuis moins de 6 h restent dans la boucle, le temps du
 # controle final.
 FENETRE_APRES = timedelta(hours=6)
-# Match encore sans aucune compo chez Bzzoiro : une requete toutes les 3 h
-# (hors veille serree) au lieu d'une toutes les 5 min. Depuis l'ouverture a
-# tous les championnats du calendrier (~60 matchs/jour), 5 min vaudraient
-# 288 requetes par match et par jour sur un quota de 7 500.
-PAS_SANS_COMPO = timedelta(hours=3)
+# Matchs sans compo a suivre : un match annule ou reporte n'aura pas de onze
+# ce jour-la (Rayo-Athletic, annule, gardait une "officielle" du 06/12).
+STATUTS_SANS_COMPO = ("postponed", "canceled", "cancelled")
 # Derniere requete restee sans compo, par match (memoire du worker : un
 # redemarrage coute au pire une requete de plus par match).
 _DERNIERE_SANS_COMPO: dict[int, datetime] = {}
@@ -195,14 +203,27 @@ def est_confirmee(brut: dict[str, Any] | None) -> bool:
     return bool(brut) and brut.get("lineup_status") == "confirmed"
 
 
-def type_de_compo(brut: dict[str, Any] | None) -> str:
+def type_de_compo(
+    brut: dict[str, Any] | None,
+    coup_envoi: datetime | None = None,
+    maintenant: datetime | None = None,
+) -> str:
     """Type attendu par lineup_resolver.PRIORITY.
 
-    official (0) quand Bzzoiro confirme, bzzoiro (1) sinon. Les deux
-    coexistent : c'est ce qui historise la compo probable une fois
-    l'officielle publiee, sans table supplementaire.
+    official (0) quand Bzzoiro confirme ET que l'annonce des clubs a pu avoir
+    lieu (moins de SEUIL_OFFICIELLE avant le coup d'envoi), bzzoiro (1)
+    sinon. Un "confirmed" plus precoce est une prevision deguisee : il reste
+    probable. Les deux types coexistent : c'est ce qui historise la compo
+    probable une fois l'officielle publiee, sans table supplementaire.
+
+    Sans coup d'envoi connu (rattrapage d'apres match), on suit Bzzoiro.
     """
-    return "official" if est_confirmee(brut) else "bzzoiro"
+    if not est_confirmee(brut):
+        return "bzzoiro"
+    if coup_envoi is None:
+        return "official"
+    maintenant = maintenant or datetime.now(UTC)
+    return "official" if coup_envoi - maintenant <= SEUIL_OFFICIELLE else "bzzoiro"
 
 
 # ── Regle d'interrogation ───────────────────────────────────────────────────
@@ -217,16 +238,11 @@ async def doit_interroger(
 ) -> bool:
     """Faut-il interroger l'API pour ce match, maintenant ?
 
-    - aucune compo -> oui, on cherche la probable (toutes les 3 h, puis a
-      chaque passage dans les 90 dernieres minutes) ;
-    - probable en base -> une requete a H-24, une a H-6 ;
-    - dans les 90 dernieres minutes -> a chaque passage ; MEME si une compo
-      "confirmed" est deja en base (toutes les 10 min) : Bzzoiro la publie
-      vers H-3 et la corrige jusqu'au coup d'envoi ;
+    - plus de 90 minutes avant -> une requete par heure, qu'il y ait une
+      probable ou non : la prevision Bzzoiro evolue jusqu'a la veille ;
+    - dans les 90 dernieres minutes -> a chaque passage (5 min), MEME si une
+      officielle est deja en base : Bzzoiro la corrige jusqu'au coup d'envoi ;
     - apres le coup d'envoi -> une derniere requete a +30 min, puis plus rien.
-
-    Les deux controles intermediaires rattrapent une compo revisee entre-temps
-    (blessure a l'entrainement) sans payer deux jours de veille.
     """
     from app.ingestion.lineup_resolver import MANUAL_TYPES
     from app.models.lineups import TeamLineup
@@ -238,9 +254,12 @@ async def doit_interroger(
     # Seules les compos captees chez Bzzoiro comptent : une compo enregistree
     # a la main ne dit rien de ce que Bzzoiro publie.
     lignes = [(t, u) for t, u in lignes if t not in MANUAL_TYPES]
-    derniere = max((u for _, u in lignes if u is not None), default=None)
-    if not lignes:
-        derniere = derniere_sans_compo
+    # Derniere requete, avec ou sans compo rendue : une reponse vide ne
+    # rafraichit pas updated_at, la memoire du worker la note.
+    captures = [u for _, u in lignes if u is not None]
+    if derniere_sans_compo is not None:
+        captures.append(derniere_sans_compo)
+    derniere = max(captures, default=None)
 
     if coup_envoi is None:
         # Sans coup d'envoi connu, mieux vaut une requete de trop qu'une compo
@@ -254,25 +273,8 @@ async def doit_interroger(
             return False
         return derniere is None or derniere < coup_envoi + CONTROLE_FINAL
     if reste <= VEILLE_SERREE:
-        if any(t == "official" for t, _ in lignes) and derniere is not None:
-            return maintenant - derniere >= PAS_OFFICIELLE
         return True
-
-    if not lignes:
-        return derniere_sans_compo is None or maintenant - derniere_sans_compo >= PAS_SANS_COMPO
-    if any(t == "official" for t, _ in lignes):
-        # "confirmed" capte tot : on attend la veille serree pour la reverifier.
-        return False
-    if derniere is None:
-        return True
-
-    # Un controle par fenetre : on n'interroge que si la derniere capture date
-    # d'avant l'entree dans cette fenetre.
-    for seuil in CONTROLES_INTERMEDIAIRES:
-        if reste <= seuil and derniere < coup_envoi - seuil:
-            return True
-
-    return False
+    return derniere is None or maintenant - derniere >= PAS_HORS_VEILLE
 
 
 # ── Ecriture des compos ─────────────────────────────────────────────────────
@@ -300,22 +302,30 @@ async def ecrire_compos(
     fixture_id: int,
     equipes: dict[str, str],
     brut: dict[str, Any] | None,
+    coup_envoi: datetime | None = None,
 ) -> int:
     """Ecrit une ligne team_lineups par camp pourvu. Rend le nombre ecrit.
 
     Ne remplace que la ligne du MEME type : une compo probable deja en base
     survit a la publication de l'officielle, ce qui historise sans table
     supplementaire.
+
+    published_at = moment ou CE onze est apparu chez nous. Il est fixe a la
+    creation de la ligne et ne bouge plus tant que le onze est le meme : le
+    updated_at de Bzzoiro change a chaque consultation et faisait croire a une
+    officielle publiee a l'instant.
     """
     from app.models.lineups import TeamLineup, TeamLineupPlayer
 
     if not brut:
         return 0
 
+    maintenant = datetime.now(UTC)
     blocs = brut.get("lineups") or {}
     statut = brut.get("lineup_status")
-    publie = _parse_date(brut.get("updated_at"))
-    type_compo = type_de_compo(brut)
+    type_compo = type_de_compo(brut, coup_envoi, maintenant)
+    # Rattrapage d'apres match : l'heure de Bzzoiro est la seule disponible.
+    publie = maintenant if coup_envoi is not None else _parse_date(brut.get("updated_at"))
 
     ecrites = 0
     for cote, nom_equipe in equipes.items():
@@ -343,8 +353,7 @@ async def ecrire_compos(
             if {(a, b) for a, b in anciens} == nouveaux:
                 # Meme compo : on note seulement qu'elle a ete reverifiee.
                 existante.lineup_status = statut
-                existante.published_at = publie
-                existante.updated_at = datetime.now(UTC)
+                existante.updated_at = maintenant
                 ecrites += 1
                 continue
             if type_compo == "official":
@@ -415,6 +424,8 @@ async def sync_avant_match(
             # Matchs commences depuis moins de 6 h : controle final du onze.
             BzzEvent.event_date > maintenant - FENETRE_APRES,
             BzzEvent.event_date <= maintenant + timedelta(hours=heures),
+            or_(BzzEvent.status.is_(None), BzzEvent.status.notin_(STATUTS_SANS_COMPO)),
+            Fixture.status.notin_(["postponed", "cancelled"]),
         )
     )).all()
 
@@ -432,6 +443,7 @@ async def sync_avant_match(
             session, fixture.id,
             {"home": fixture.home_team, "away": fixture.away_team},
             brut,
+            ev.event_date,
         )
         ecrites += n
         if n:
