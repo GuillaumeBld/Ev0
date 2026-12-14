@@ -70,6 +70,48 @@ function toutesLesCompos(main: FixtureTeamLineup | null | undefined): FixtureTea
 const XG_STEP = 0.1
 const XG_MIN = 0.1
 
+/** Lit un xG saisi (virgule ou point) ; null si invalide ou sous le plancher. */
+function parseXg(raw: string): number | null {
+  const n = Number(raw.trim().replace(',', '.'))
+  if (!raw.trim() || !Number.isFinite(n) || n < XG_MIN || n > 10) return null
+  return Math.round(n * 100) / 100
+}
+
+/** Champ xG éditable : la valeur est appliquée à la validation (Entrée) ou en quittant le champ. */
+function XgInput({
+  value,
+  onCommit,
+  label,
+  className,
+}: {
+  value: number | null
+  onCommit: (n: number) => void
+  label: string
+  className: string
+}) {
+  const [draft, setDraft] = useState(value != null ? fmtXg(value) : '')
+  useEffect(() => setDraft(value != null ? fmtXg(value) : ''), [value])
+  const commit = () => {
+    const n = parseXg(draft)
+    if (n == null) setDraft(value != null ? fmtXg(value) : '')
+    else if (n !== value) onCommit(n)
+  }
+  return (
+    <input
+      className={className}
+      inputMode="decimal"
+      placeholder="xG"
+      aria-label={label}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+      }}
+    />
+  )
+}
+
 /** Signalement API sans le préfixe technique « team=X: ». */
 const cleanWarning = (w: string) => w.replace(/^team=[^:]*:\s*/, '')
 
@@ -135,6 +177,9 @@ function CalculatorInner() {
   // xG ajusté à la main (null = xG du marché) et cotes du marché trop anciennes (503 du calcul).
   const [xgOv, setXgOv] = useState<PerSide<number | null>>({ home: null, away: null })
   const [staleSince, setStaleSince] = useState<string | null>(null)
+  // Pas de xG tiré du marché pour ce match (503) : on passe en saisie manuelle des xG.
+  const [marketDown, setMarketDown] = useState(false)
+  const [manualDraft, setManualDraft] = useState<PerSide<string>>({ home: '', away: '' })
   const reqSeq = useRef(0)
   const selectedIdRef = useRef(selectedId)
   selectedIdRef.current = selectedId
@@ -204,6 +249,8 @@ function CalculatorInner() {
     setPens({ home: null, away: null })
     setXgOv({ home: null, away: null })
     setStaleSince(null)
+    setMarketDown(false)
+    setManualDraft({ home: '', away: '' })
     if (selectedId == null) return
     let cancelled = false
     Promise.allSettled([getFixtureLineups(selectedId), getPenTakers(selectedId), getFixturePlayerOdds(selectedId)]).then(
@@ -307,22 +354,22 @@ function CalculatorInner() {
           if (seq !== reqSeq.current || res.fixture_id !== selectedId) return
           setPricing(res)
           setError(null)
-          setStaleSince(null)
+          // Calcul sur xG saisis à la main : on garde l'état « marché indisponible » affiché.
+          if (xgOv.home == null && xgOv.away == null) {
+            setStaleSince(null)
+            setMarketDown(false)
+          }
         })
         .catch((e: any) => {
           if (seq !== reqSeq.current) return
           const detail = e?.response?.data?.detail
           if (e?.response?.status === 503) {
-            // Même règle que l'ancienne page : 503 = pas de cotes du marché assez récentes
-            // pour en tirer le xG (MarketXgService.MAX_SNAPSHOT_AGE) ; plus de calcul affiché.
+            // 503 = pas de cotes du marché assez récentes pour en tirer le xG
+            // (MarketXgService.MAX_SNAPSHOT_AGE) : on propose la saisie manuelle des xG.
             setPricing(null)
-            if (detail?.last_scraped_at) {
-              setStaleSince(detail.last_scraped_at)
-              setError(null)
-            } else {
-              setStaleSince(null)
-              setError('Pas de cotes du marché pour ce match.')
-            }
+            setMarketDown(true)
+            setError(null)
+            setStaleSince(detail?.last_scraped_at ?? null)
             return
           }
           setError(
@@ -477,15 +524,20 @@ function CalculatorInner() {
                         <button className={s.xgBtn} onClick={() => bumpXg(side, -XG_STEP)} aria-label={`Baisser le xG de ${side === 'home' ? homeName : awayName}`}>
                           −
                         </button>
-                        <b style={{ color: '#e6edf3' }}>
-                          {fmtXg(xgOv[side] ?? (side === 'home' ? pricing.home_match_xg : pricing.away_match_xg))}
-                        </b>
+                        <XgInput
+                          className={s.xgInput}
+                          label={`xG de ${side === 'home' ? homeName : awayName}`}
+                          value={xgOv[side] ?? (side === 'home' ? pricing.home_match_xg : pricing.away_match_xg)}
+                          onCommit={(n) => setXgOv((cur) => ({ ...cur, [side]: n }))}
+                        />
                         <button className={s.xgBtn} onClick={() => bumpXg(side, XG_STEP)} aria-label={`Monter le xG de ${side === 'home' ? homeName : awayName}`}>
                           +
                         </button>
                       </span>
                     ))}
-                    {adjusted ? (
+                    {marketDown ? (
+                      ' — xG saisis à la main (pas de cotes du marché récentes)'
+                    ) : adjusted ? (
                       <>
                         {' — ajusté à la main · '}
                         <button className={s.linkBtn} onClick={() => setXgOv({ home: null, away: null })}>
@@ -497,10 +549,45 @@ function CalculatorInner() {
                     )}
                   </div>
                 )}
-                {staleSince && (
+                {marketDown && (
                   <div style={{ fontSize: 13, marginTop: 6, color: '#ffc98a' }}>
-                    Cotes du marché anciennes ({fmtAge(staleSince)})
+                    {staleSince
+                      ? `Cotes du marché anciennes (${fmtAge(staleSince)})`
+                      : 'Pas de cotes du marché pour ce match'}
+                    {' : '}renseigne les xG des deux équipes pour calculer.
                   </div>
+                )}
+                {marketDown && !pricing && (
+                  <form
+                    style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, marginTop: 12, fontSize: 14 }}
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      const h = parseXg(manualDraft.home)
+                      const a = parseXg(manualDraft.away)
+                      if (h != null && a != null) setXgOv({ home: h, away: a })
+                    }}
+                  >
+                    {sides.map((side) => (
+                      <label key={side} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span>{side === 'home' ? homeName : awayName}</span>
+                        <input
+                          className={s.xgInput}
+                          inputMode="decimal"
+                          placeholder="xG"
+                          aria-label={`xG de ${side === 'home' ? homeName : awayName}`}
+                          value={manualDraft[side]}
+                          onChange={(e) => setManualDraft((cur) => ({ ...cur, [side]: e.target.value }))}
+                        />
+                      </label>
+                    ))}
+                    <button
+                      type="submit"
+                      className={s.saveBtn}
+                      disabled={parseXg(manualDraft.home) == null || parseXg(manualDraft.away) == null || loading}
+                    >
+                      {loading ? 'Calcul…' : 'Calculer'}
+                    </button>
+                  </form>
                 )}
                 {error && (
                   <div style={{ fontSize: 13, marginTop: 6, color: '#ffc98a' }}>{error}</div>
