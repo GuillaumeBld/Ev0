@@ -24,6 +24,7 @@ def test_parse_substitution_nominale():
         "event_type": "substitution",
         "minute": 63,
         "related_player_name": "Ousmane Dembélé",
+        "related_player_id": None,
     }]
 
 

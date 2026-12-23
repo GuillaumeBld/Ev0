@@ -56,6 +56,35 @@ class BlendedRhythm:
     assist_rate_per_90: float
     seasons_used: int
     has_career: bool
+    # Taille d'échantillon (matchs de 90 min, pondérés par l'ancienneté) :
+    # dit quelle confiance accorder au rythme avant de le ramener vers le poste.
+    goal_n90: float | None = None
+    assist_n90: float | None = None
+    # Buteur hors dernière saison Bzzoiro : ce que le joueur avait montré AVANT
+    # la saison lue par Alpha. n90 = 0 -> aucun passé connu.
+    passe_goal_rate: float | None = None
+    passe_goal_n90: float | None = None
+
+
+def _echantillon(entries: list[tuple[int, float, float]], decay: float) -> float:
+    return sum(m * decay**age for age, m, _ in entries if m >= MIN_SEASON_MINUTES) / 90.0
+
+
+def _tailles(
+    entries_goal: list[tuple[int, float, float]],
+    entries_assist: list[tuple[int, float, float]],
+    annee_courante: int,
+    annee_alpha: int | None,
+) -> dict[str, float | None]:
+    """Échantillons du mélange, et rythme buteur sans la saison lue par Alpha."""
+    age_alpha = None if annee_alpha is None else annee_courante - annee_alpha
+    passe = [e for e in entries_goal if e[0] != age_alpha]
+    return {
+        "goal_n90": _echantillon(entries_goal, BLEND_DECAY),
+        "assist_n90": _echantillon(entries_assist, ASSIST_BLEND_DECAY),
+        "passe_goal_rate": blend_rate(passe),
+        "passe_goal_n90": _echantillon(passe, BLEND_DECAY),
+    }
 
 
 def blend_rate(
@@ -238,6 +267,7 @@ async def blended_rhythms_for(
             assist_rate_per_90=taux_assist,
             seasons_used=len(entries_goal),
             has_career=n_carriere > 0,
+            **_tailles(entries_goal, entries_assist, current_year, max(couvertes, default=None)),
         )
     return out
 
@@ -351,4 +381,5 @@ async def blended_rhythm(session: AsyncSession, player_api_id: int) -> BlendedRh
         assist_rate_per_90=blended_assist,
         seasons_used=len(goal_entries),
         has_career=n_career_used > 0,
+        **_tailles(goal_entries, assist_entries, current_year, max(bzz_covered_years, default=None)),
     )

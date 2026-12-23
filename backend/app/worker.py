@@ -24,7 +24,7 @@ from sqlalchemy.pool import NullPool
 from app.cache import close_redis
 from app.config import settings
 from app.db import DATABASE_URL, async_session, engine
-from app.ingestion.auto_settle import settle_approved_recommendations
+from app.ingestion.auto_settle import reprendre_les_perdus, settle_approved_recommendations
 from app.ingestion.bzzoiro.aggregate import aggregate_all_leagues
 from app.ingestion.bzzoiro.client import BzzoiroClient
 from app.ingestion.bzzoiro.coverage_check import check_coverage
@@ -649,11 +649,9 @@ async def job_autopilot_settle():
 
     try:
         from app.autopilot.trainer import fine_tune_from_db
-        from app.ingestion.auto_settle import _names_match
-        from app.ingestion.bzzoiro.sync_incidents import SENTINEL_UNAVAILABLE_TYPE
+        from app.ingestion.auto_settle import Regleur
         from app.models.autopilot import AutopilotDecision
         from app.models.fixtures import Fixture
-        from app.models.match_events import MatchEvent
         from app.models.recommendations import Recommendation
 
         async with async_session() as session:
@@ -685,108 +683,34 @@ async def job_autopilot_settle():
             batch_won = 0
             batch_lost = 0
             batch_pnl = 0.0
-            # Par fixture : types d'events présents + nb d'events "but"
-            # (cache — le backlog peut être gros)
-            from sqlalchemy import func as sa_func
-            _GOAL_TYPES = ("goal", "own_goal", "penalty_goal")
-            _fixture_events_info: dict[int, dict] = {}
+            regleur = Regleur(session)
             for decision, rec, fixture in rows:
                 if not rec or not fixture:
                     continue
 
-                if fixture.id not in _fixture_events_info:
-                    _ev_res = await session.execute(
-                        select(MatchEvent.event_type, sa_func.count())
-                        .where(MatchEvent.fixture_id == fixture.id)
-                        .group_by(MatchEvent.event_type)
-                    )
-                    _counts = dict(_ev_res.all())
-                    _fixture_events_info[fixture.id] = {
-                        "types": set(_counts),
-                        "goals": sum(_counts.get(t, 0) for t in _GOAL_TYPES),
-                    }
-                _ev_info = _fixture_events_info[fixture.id]
-
-                # Couverture events COMPLÈTE exigée avant tout règlement :
-                # régler sur des events partiels marque LOST des paris gagnants
-                # (constaté le 09/07 : ~40% de couverture → 638 lost dont une
-                # partie était en réalité gagnée).
-                _complete = (
-                    fixture.home_score is not None
-                    and fixture.away_score is not None
-                    and _ev_info["goals"] == fixture.home_score + fixture.away_score
-                )
-                if not _complete:
-                    # Incidents définitivement indisponibles (404 Bzzoiro),
-                    # jamais complétables → VOID. Sinon on attend le backfill.
-                    if SENTINEL_UNAVAILABLE_TYPE in _ev_info["types"]:
-                        decision.result = "void"
-                        decision.pnl = 0.0
-                        decision.reward = 0.0
-                        decision.settled_at = datetime.now(UTC)
-                        settled_count += 1
+                # Meme juge que le reglement des recos.
+                resultat = (await regleur.verdict(rec, fixture)).resultat
+                if resultat is None:
                     continue
 
-                # Reward shaping for skip decisions (action_idx == 0)
-                if decision.action_idx == 0:
-                    # Map market_type → MatchEvent.event_type
-                    _skip_market_to_event = {
-                        "goalscorer": "goal",
-                        "anytime_score": "goal",
-                        "assist": "assist",
-                        "anytime_assist": "assist",
-                    }
-                    _skip_event_type = _skip_market_to_event.get(
-                        rec.market_type, rec.market_type
-                    )
-
-                    ev_skip_result = await session.execute(
-                        select(MatchEvent).where(
-                            MatchEvent.fixture_id == fixture.id,
-                            MatchEvent.event_type == _skip_event_type,
-                        )
-                    )
-                    would_have_won = any(
-                        _names_match(ev.player_name, decision.player_name)
-                        for ev in ev_skip_result.scalars().all()
-                    )
-
-                    if would_have_won:
-                        # Skip was wrong — missed a winner
-                        decision.result = "skip_wrong"
-                        decision.pnl = 0.0
-                        decision.reward = -0.01
-                    else:
-                        # Skip was right — avoided a loss
-                        decision.result = "skip_correct"
-                        decision.pnl = 0.0
-                        decision.reward = 0.02
-
+                if resultat == "void":
+                    decision.result = "void"
+                    decision.pnl = 0.0
+                    decision.reward = 0.0
                     decision.settled_at = datetime.now(UTC)
                     settled_count += 1
                     continue
 
-                # Map market_type → MatchEvent.event_type
-                _market_to_event = {
-                    "goalscorer": "goal",
-                    "anytime_score": "goal",
-                    "assist": "assist",
-                    "anytime_assist": "assist",
-                }
-                _event_type = _market_to_event.get(rec.market_type, rec.market_type)
+                won = resultat == "won"
 
-                # Check match events for outcome (même matching de noms que
-                # le settlement principal : accents/tirets/2e prénom)
-                ev_result = await session.execute(
-                    select(MatchEvent).where(
-                        MatchEvent.fixture_id == fixture.id,
-                        MatchEvent.event_type == _event_type,
-                    )
-                )
-                won = any(
-                    _names_match(ev.player_name, rec.player_name)
-                    for ev in ev_result.scalars().all()
-                )
+                # Reward shaping for skip decisions (action_idx == 0)
+                if decision.action_idx == 0:
+                    decision.result = "skip_wrong" if won else "skip_correct"
+                    decision.pnl = 0.0
+                    decision.reward = -0.01 if won else 0.02
+                    decision.settled_at = datetime.now(UTC)
+                    settled_count += 1
+                    continue
 
                 result_str = "won" if won else "lost"
                 stake = decision.stake or 0.0
@@ -804,7 +728,7 @@ async def job_autopilot_settle():
                 # Also update linked recommendation (always 10€ fixed stake for display)
                 if rec.result is None:
                     rec.result = result_str
-                    rec.pnl = round(10.0 * (decision.best_odds - 1) if won else -10.0, 2)
+                    rec.pnl = round(10.0 * (rec.best_odds - 1) if won else -10.0, 2)
                     rec.settled_utc = datetime.now(UTC)
 
                 settled_count += 1
@@ -984,6 +908,21 @@ async def job_auto_settle():
     try:
         async with async_session() as session:
             stats = await settle_approved_recommendations(session)
+
+        # Une seule fois : rejuge les paris inscrits PERDU a tort.
+        try:
+            async with async_session() as session:
+                reprise = await reprendre_les_perdus(session)
+            if reprise:
+                await send_alert(
+                    f"♻️ <b>[Ev0] Historique corrigé</b>\n\n"
+                    f"{reprise['relus']} paris perdus relus :\n"
+                    f"• Passés gagnés : {reprise['won']}\n"
+                    f"• Passés annulés : {reprise['void']}",
+                    channel="autopilot",
+                )
+        except Exception:
+            logger.exception("auto_settle: reprise des perdus en echec")
 
         settled = stats["settled"]
         logger.info("auto_settle: settled %d recommendations", settled)

@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.api._badges import badge_fields
 from app.db import get_db
@@ -218,7 +219,11 @@ async def get_match_detail(
         from app.ingestion.lineup_resolver import PRIORITY
 
         lignes = (await session.execute(
-            select(TeamLineup).where(TeamLineup.fixture_id == fixture.id)
+            # Joueurs charges d'avance : lus apres coup hors contexte async, ils
+            # faisaient repondre 500 a toute fiche match pourvue d'une compo.
+            select(TeamLineup)
+            .options(selectinload(TeamLineup.players))
+            .where(TeamLineup.fixture_id == fixture.id)
         )).scalars().all()
         for ligne in lignes:
             actuelle = compos.get(ligne.team)
