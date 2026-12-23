@@ -179,7 +179,8 @@ def test_un_joueur_sans_stats_recoit_un_prix_et_non_une_absence():
 
 def test_un_joueur_etabli_garde_sa_cote():
     a = _alloc(_joueur("Titulaire", "FW", xg90=0.35, xa90=0.08, minutes=1200.0, matchs=14))
-    assert a.poids_mesure_goal == 1.0
+    # 13,3 matchs de 90 min face a 15 de rappel : pres de la moitie mesuree.
+    assert math.isclose(a.poids_mesure_goal, 13.33 / 28.33, abs_tol=0.01)
     assert 2.0 <= a.fair_odds_goal <= 10.0
     assert a.fair_odds_assist > 1.0
 

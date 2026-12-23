@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.pricing.assist import ASSIST_GOAL_RATE
 from app.pricing.career_blend import blended_rhythm
+from app.pricing.postes_reels import poser_postes_reels
 from app.pricing.team_xg import (
     MIN_LINEUP_STARTERS,
     PlayerAllocation,
@@ -110,6 +111,12 @@ async def _apply_blended_rhythm(
             q["xg_per_90"] = rhythm.goal_rate_per_90
             q["xa_per_90"] = rhythm.assist_rate_per_90
             q["carriere_xa_per_90"] = rhythm.assist_rate_per_90
+            q["assist_n90"] = rhythm.assist_n90
+            if rhythm.goal_n90 is not None:
+                # Le mélange contient déjà la saison en cours : il est ramené
+                # vers le poste selon SON échantillon, pas celui de la saison.
+                q["goal_n90"] = rhythm.goal_n90
+                q["rythme_beta"] = True
             ids_with_career.add(p["player_id"])
         out.append(q)
     return out, ids_with_career
@@ -195,6 +202,9 @@ async def compute_beta_allocations(
     away_players_db = await _load_players_matching_alpha(
         db, fixture, fixture.away_team, away_bzz_team_id
     )
+
+    await poser_postes_reels(db, home_players_db, home_bzz_team_id)
+    await poser_postes_reels(db, away_players_db, away_bzz_team_id)
 
     home_players_beta, home_ids_with_career = await _apply_blended_rhythm(db, home_players_db)
     away_players_beta, away_ids_with_career = await _apply_blended_rhythm(db, away_players_db)

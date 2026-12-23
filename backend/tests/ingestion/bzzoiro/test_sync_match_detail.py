@@ -8,6 +8,8 @@ de tirs sur 8 965 matchs termines.
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from app.ingestion.bzzoiro.sync_match_detail import (
     doit_interroger,
     ecrire_compos,
@@ -547,3 +549,71 @@ async def test_un_match_n_attendant_que_sa_compo_ne_redemande_pas_les_tirs():
 
     appels = [c.args[0] for c in client.get_page.await_args_list]
     assert appels == ["/api/v2/events/1/lineups/"]
+
+
+# --- Officielle seulement quand le onze est stable (23/12/2026) -------------
+
+
+def _onze(premier=1):
+    return [{"id": i} for i in range(premier, premier + 11)]
+
+
+@pytest.fixture
+def _memoire_vide():
+    from app.ingestion.bzzoiro import sync_match_detail as m
+
+    m._ONZE_CONFIRME.clear()
+    yield
+    m._ONZE_CONFIRME.clear()
+
+
+def _stable(onze, avant_ko):
+    from app.ingestion.bzzoiro.sync_match_detail import onze_stable
+
+    ko = MAINTENANT + timedelta(hours=3)
+    return onze_stable(7, "home", onze, ko, ko - timedelta(minutes=avant_ko))
+
+
+def test_officielle_au_deuxieme_passage_identique(_memoire_vide):
+    assert _stable(_onze(), 60) is False
+    assert _stable(_onze(), 55) is True
+
+
+def test_onze_qui_change_repart_de_zero(_memoire_vide):
+    assert _stable(_onze(), 60) is False
+    assert _stable(_onze(2), 55) is False
+    assert _stable(_onze(2), 50) is True
+
+
+def test_confirmed_d_avant_l_annonce_attend_h_50(_memoire_vide):
+    """08/12 : onze provisoire "confirmed" a H-72, corrige a H-57. Il ne doit
+    jamais etre affiche officiel ; le vrai l'est des qu'il est stable."""
+    assert _stable(_onze(), 72) is False
+    assert _stable(_onze(), 62) is False
+    assert _stable(_onze(2), 57) is False
+    assert _stable(_onze(2), 52) is True
+
+
+def test_confirmed_precoce_jamais_corrige_devient_officiel(_memoire_vide):
+    assert _stable(_onze(), 85) is False
+    assert _stable(_onze(), 55) is False
+    assert _stable(_onze(), 50) is True
+
+
+def test_onze_incomplet_jamais_officiel_avant_le_match(_memoire_vide):
+    assert _stable(_onze()[:9], 40) is False
+    assert _stable(_onze()[:9], 30) is False
+    assert _stable(_onze()[:9], -30) is True
+
+
+async def test_onze_pas_encore_stable_est_ecrit_en_probable(_memoire_vide):
+    session = _session()
+    vide = MagicMock()
+    vide.scalar_one_or_none.return_value = None
+    session.execute = AsyncMock(return_value=vide)
+    ko = datetime.now(UTC) + timedelta(minutes=60)
+
+    await ecrire_compos(session, 7, {"home": "Fulham"}, _reponse_compos("confirmed"), ko)
+
+    compo = next(c.args[0] for c in session.add.call_args_list if hasattr(c.args[0], "lineup_type"))
+    assert compo.lineup_type == "bzzoiro"

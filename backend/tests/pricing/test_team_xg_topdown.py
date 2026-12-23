@@ -64,7 +64,9 @@ class TestComputePlayerSharesTopDown:
         """Le pari couvre le poste 90 minutes : un titulaire qui sort a l'heure
         de jeu garde la meme part que s'il jouait tout le match."""
         complet = compute_player_shares(_onze(SAMPLE_FW, SAMPLE_MF), "Team", lambda_team=1.5)
-        partiel_fw = {**SAMPLE_FW, "minutes_played": 15 * 55}
+        # Meme echantillon (1 350 min) etale sur plus de matchs : seules les
+        # minutes par match changent, pas la fiabilite du rythme.
+        partiel_fw = {**SAMPLE_FW, "matches_played": 25, "minutes_played": SAMPLE_FW["minutes_played"]}
         partiel = compute_player_shares(_onze(partiel_fw, SAMPLE_MF), "Team", lambda_team=1.5)
         assert complet[0].npxg_share == pytest.approx(partiel[0].npxg_share, rel=1e-6)
 

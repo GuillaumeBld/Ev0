@@ -118,8 +118,10 @@ class TestPositionBuckets:
             "finishing_delta": 0.0,
         }
 
-    def test_df_share_proportional_no_flat_discount(self):
-        """11-bucket system: FW and DF with identical stats → equal shares (no flat discount)."""
+    def test_df_part_au_plus_proche_de_ses_stats(self):
+        """Memes stats sur 20 matchs : le defenseur pese un peu moins que
+        l'attaquant (poste derriere la saison, 0,9 but par xG mesure sur cinq
+        saisons), sans tomber a la part d'un defenseur ordinaire."""
         fw = self._make_player("FW1", "FW", 0.30)
         df = self._make_player("DF1", "DF", 0.30)
 
@@ -127,9 +129,7 @@ class TestPositionBuckets:
         share_fw = next(s for s in shares if s.player_name == "FW1").npxg_share
         share_df = next(s for s in shares if s.player_name == "DF1").npxg_share
 
-        ratio = share_df / share_fw
-        # No flat discount applied — ratio should be ~1.0 (same npxg_per_90 input)
-        assert ratio == pytest.approx(1.0, abs=0.05)
+        assert 0.5 < share_df / share_fw < 0.9
 
     def test_un_poste_de_plus_partage_le_meme_xg(self):
         """Depuis le 26/11/2026 les postes se partagent exactement le xG de

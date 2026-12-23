@@ -29,10 +29,8 @@ from app.pricing.assist import (
     calculate_assist_lambda,
     calculate_supersub_prob_assist,
 )
-from app.pricing.goalscorer import (
-    calculate_finishing_multiplier,
-    calculate_supersub_prob,
-)
+from app.pricing.goalscorer import calculate_supersub_prob
+from app.pricing.postes_reels import PRIOR_XA_REEL, PRIOR_XG_REEL, poser_postes_reels
 from app.services.competitions import (
     SELECTION_COMPETITION_IDS,
     WC2026_COMPETITION_API_ID,
@@ -497,6 +495,78 @@ def _rappel_sans_xg(
     return poids * taux_reel + (1.0 - poids) * repli, poids
 
 
+# ── Rythme buteur et passeur (revu le 23/12/2026) ─────────────────
+#
+# Cas Onyeka (Elversberg) : 671 minutes a 0,58 xG/90 suffisaient a le croire
+# sur parole (le seuil de 450 minutes etait passe), puis le multiplicateur de
+# finition l'augmentait encore de 30 %, parce que ses tirs etaient compares a
+# ceux d'un milieu central. Site a 2,00-2,24, bookmakers a 2,65-3,60.
+#
+# Regle : la saison en cours pese autant que son echantillon, face a ce que le
+# joueur avait montre avant, lui-meme ramene vers son poste. Aucun seuil : 7
+# matchs pesent un tiers, 15 matchs la moitie.
+#
+#     repli  = (n_passe x taux_passe + 7 x poste) / (n_passe + 7)
+#     rythme = (n x saison + 15 x repli) / (n + 15)
+#
+# Regle sur aout-novembre (831 buts), verifie sur le mois suivant (529 buts) :
+# les joueurs a plus de 35 % du jeu de leur equipe etaient annonces a 210 buts
+# pour 154 marques ; ils le sont desormais a 88 pour 88.
+RAPPEL_SAISON_MATCHS: float = 15.0
+RAPPEL_POSTE_MATCHS: float = 7.0
+RAPPEL_POSTE_PASSE_MATCHS: float = 10.0
+# Part des vrais buts dans le rythme de la saison, le reste venant du xG.
+POIDS_BUTS_REELS: float = 0.15
+# Poids de la forme (5 derniers matchs) dans le rythme buteur.
+POIDS_FORME_BUT: float = 0.10
+
+# Buts reellement marques par xG. Stable sur cinq saisons : 0,85 a 0,94 pour
+# les defenseurs (2 076 buts), 0,99 a 1,04 pour milieux et attaquants.
+CONVERSION_PAR_FAMILLE: dict[str, float] = {"DF": 0.90}
+
+
+def _prior_but(p: dict[str, Any]) -> float:
+    reel = PRIOR_XG_REEL.get(p.get("poste_reel") or "")
+    if reel is not None:
+        return reel
+    return position_prior(p.get("position"), POSITION_PRIOR_XG, _PRIOR_XG_FALLBACK)
+
+
+def _prior_passe(p: dict[str, Any]) -> float:
+    reel = PRIOR_XA_REEL.get(p.get("poste_reel") or "")
+    if reel is not None:
+        return reel
+    return position_prior(p.get("position"), POSITION_PRIOR_XA, _PRIOR_XA_FALLBACK)
+
+
+def _ramener(taux: float, n90: float, repli: float, k: float) -> tuple[float, float]:
+    """(taux ramene vers `repli` comme k matchs, part venant du taux)."""
+    n90 = max(n90, 0.0)
+    poids = n90 / (n90 + k)
+    return poids * taux + (1.0 - poids) * repli, poids
+
+
+def rythme_buteur(p: dict[str, Any], minutes: float, minutes_xg: float) -> tuple[float, float]:
+    """(rythme buteur par 90, part mesuree sur le joueur) hors forme."""
+    prior = _prior_but(p)
+    if p.get("rythme_beta"):
+        # Beta : le melange carriere, saison en cours comprise.
+        return _ramener(p.get("npxg_per_90") or 0.0, p.get("goal_n90") or 0.0,
+                        prior, RAPPEL_POSTE_MATCHS)
+    n_passe = p.get("passe_goal_n90")
+    if n_passe is not None:
+        repli, poids_passe = _ramener(p.get("passe_goal_rate") or 0.0, n_passe,
+                                      prior, RAPPEL_POSTE_MATCHS)
+    else:
+        carriere = p.get("carriere_xg_per_90")
+        repli, poids_passe = (prior, 0.0) if carriere is None else (carriere, 1.0)
+    taux = p.get("npxg_per_90") or p.get("xg_per_90") or 0.0
+    if minutes > 0 and p.get("goals_total") is not None:
+        taux = (1 - POIDS_BUTS_REELS) * taux + POIDS_BUTS_REELS * 90.0 * p["goals_total"] / minutes
+    rythme, poids = _ramener(taux, minutes_xg / 90.0, repli, RAPPEL_SAISON_MATCHS)
+    return rythme, poids + (1.0 - poids) * poids_passe
+
+
 async def _enrichir_rythme_carriere(db: AsyncSession, players: list[dict[str, Any]]) -> None:
     """Pose `carriere_xg_per_90` / `carriere_xa_per_90` sur chaque dict joueur.
 
@@ -526,6 +596,9 @@ async def _enrichir_rythme_carriere(db: AsyncSession, players: list[dict[str, An
             continue
         p["carriere_xg_per_90"] = r.goal_rate_per_90
         p["carriere_xa_per_90"] = r.assist_rate_per_90
+        p["assist_n90"] = r.assist_n90
+        p["passe_goal_rate"] = r.passe_goal_rate
+        p["passe_goal_n90"] = r.passe_goal_n90
 
 
 def onze_probable(players: list[dict[str, Any]]) -> set[int]:
@@ -549,17 +622,6 @@ def onze_probable(players: list[dict[str, Any]]) -> set[int]:
     return {p["player_id"] for p in onze}
 
 
-def _goal_stats(share: PlayerShare) -> dict[str, Any]:
-    return {
-        "shot_accuracy": share.shot_accuracy,
-        "xg_per_shot": share.xg_per_shot,
-        "avg_rating": share.avg_rating,        # brut (0-10)
-        "matches_played": share.matches_played,
-        "npxg_total": share.npxg_total,
-        "goals": share.goals_total,
-    }
-
-
 def _assist_stats(share: PlayerShare) -> dict[str, Any]:
     return {
         "xa_per_90": share.xa_per_90,
@@ -573,11 +635,14 @@ def _assist_stats(share: PlayerShare) -> dict[str, Any]:
 
 
 def _multiplicateur_but(share: PlayerShare) -> float:
-    # Sans match mesure, ni tirs ni xG par tir : une donnee absente n'est pas
-    # une mauvaise finition (sinon plancher x0,5 -> defenseurs cotes 150).
-    if share.rythme_sans_xg:
-        return 1.0
-    return calculate_finishing_multiplier(_goal_stats(share), share.position)
+    """Buts par xG de la famille de poste, et rien d'autre.
+
+    L'ancien multiplicateur de finition (tirs cadres, xG par tir, note) est
+    retire le 23/12/2026 : le xG par tir est deja dans le xG, il comptait donc
+    deux fois, et la comparaison se faisait au mauvais poste. Il degradait la
+    prevision des buteurs sur les deux periodes mesurees, en Alpha comme en Beta.
+    """
+    return CONVERSION_PAR_FAMILLE.get(_PRIOR_FAMILY.get(share.position or "", ""), 1.0)
 
 
 def compute_player_shares(
@@ -612,19 +677,10 @@ def compute_player_shares(
         avg_mins = p.get("avg_minutes_per_match") or ((mins / matches) if matches > 0 else 75.0)
         exp_mins = min(90.0, max(1.0, avg_mins))
 
-        # Goal weight — blend season xg_per_90 + form_xg_5 (position-specific form weight)
+        # Goal weight — saison ramenee vers le passe puis le poste (rythme_buteur)
         pos = p.get("position")
         form_w = FORM_WEIGHTS_BY_POSITION.get(pos or "", _FORM_WEIGHT_DEFAULT)
         xg_per_90 = p.get("npxg_per_90") or p.get("xg_per_90") or 0.0
-        form_xg = p.get("form_xg_5")
-        if form_xg is not None and exp_mins > 0:
-            form_rate = form_xg / (5.0 * exp_mins / 90.0)
-            blended_xg = (1 - form_w) * xg_per_90 + form_w * form_rate
-        else:
-            blended_xg = xg_per_90
-        # Regression vers le poste APRES le melange de forme : form_rate divise
-        # aussi par les minutes attendues, donc il souffre de la meme
-        # amplification. Une seule intervention couvre les deux.
         # Part de la saison jouee dans des matchs sans xG mesure : son rythme y
         # vient des vrais buts / passes (voir _player_dict_from_merged).
         part_nm = p.get("part_non_mesuree")
@@ -636,10 +692,13 @@ def compute_player_shares(
             blended_xg, poids_xg = _rappel_sans_xg(
                 xg_per_90, mins, pos, POSITION_PRIOR_XG, _PRIOR_XG_FALLBACK, p.get("carriere_xg_per_90"), part_nm)
         else:
-            blended_xg, poids_xg = regress_to_position(
-                blended_xg, mins_xg, pos, POSITION_PRIOR_XG, _PRIOR_XG_FALLBACK,
-                carriere=p.get("carriere_xg_per_90"),
-            )
+            blended_xg, poids_xg = rythme_buteur(p, mins, mins_xg)
+            # Forme : ramenee elle aussi, cinq bouts de match ne font pas un rythme.
+            form_xg = p.get("form_xg_5")
+            if form_xg is not None:
+                form_n90 = min(5, matches or 5) * exp_mins / 90.0
+                form_rate, _ = _ramener(form_xg / form_n90, mins_xg / 90.0, blended_xg, 1.0)
+                blended_xg = (1 - POIDS_FORME_BUT) * blended_xg + POIDS_FORME_BUT * form_rate
         goal_weight = blended_xg
 
         # Assist weight — blend season xa_per_90 + form_assists_5
@@ -667,6 +726,11 @@ def compute_player_shares(
         carriere_xa = p.get("carriere_xa_per_90")
         if carriere_xa is not None:
             blended_xa, poids_xa = carriere_xa, 1.0
+            # Ramene vers le poste comme 10 matchs (23/12/2026) : quelques
+            # matchs de carriere ne suffisent pas a coter un passeur.
+            if p.get("assist_n90") is not None:
+                blended_xa, poids_xa = _ramener(
+                    carriere_xa, p["assist_n90"], _prior_passe(p), RAPPEL_POSTE_PASSE_MATCHS)
         assist_weight = blended_xa
 
         entries.append((p, exp_mins, goal_weight, assist_weight, poids_xg, poids_xa))
@@ -1785,6 +1849,8 @@ async def load_match_pricing(
     # scraping tourne toutes les 60 secondes, un appel par joueur y serait
     # trop couteux.
     await _enrichir_rythme_carriere(db, home_players_db + away_players_db)
+    await poser_postes_reels(db, home_players_db, home_bzz_team_id)
+    await poser_postes_reels(db, away_players_db, away_bzz_team_id)
 
     home_shares = compute_player_shares(home_players_db, home_team, lambda_team=home_match_xg)
     away_shares = compute_player_shares(away_players_db, away_team, lambda_team=away_match_xg)

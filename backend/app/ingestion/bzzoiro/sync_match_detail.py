@@ -65,6 +65,15 @@ VEILLE_SERREE = timedelta(minutes=90)
 # l'annonce UEFA de 19 h). Les clubs publient leur onze une heure avant le
 # coup d'envoi : un "confirmed" plus precoce reste classe probable.
 SEUIL_OFFICIELLE = timedelta(minutes=65)
+# Le seuil ci-dessus ne suffit pas : un "confirmed" provisoire encore en place
+# a H-65 etait affiche officiel a la minute pres, avant d'etre corrige. Un onze
+# n'est donc officiel qu'une fois STABLE (revu le 23/12/2026) :
+# - vu identique, "confirmed", pendant au moins DUREE_STABLE ;
+# - s'il etait deja "confirmed" avant H-65, donc avant l'annonce des clubs,
+#   il ne prouve rien : on attend H-50, ou qu'il change.
+# D'ici la il reste affiche en probable, avec les memes joueurs.
+DUREE_STABLE = timedelta(minutes=4)
+SEUIL_CONFIRMEE_PRECOCE = timedelta(minutes=50)
 # Dernier controle apres le coup d'envoi : le onze reellement aligne (un
 # forfait a l'echauffement corrige encore la compo). Une seule requete.
 CONTROLE_FINAL = timedelta(minutes=30)
@@ -77,6 +86,9 @@ STATUTS_SANS_COMPO = ("postponed", "canceled", "cancelled")
 # Derniere requete restee sans compo, par match (memoire du worker : un
 # redemarrage coute au pire une requete de plus par match).
 _DERNIERE_SANS_COMPO: dict[int, datetime] = {}
+# Onze "confirmed" suivi par (match, camp) : (titulaires, premiere vue). Memoire
+# du worker : un redemarrage retarde au pire l'officielle d'un passage (5 min).
+_ONZE_CONFIRME: dict[tuple[int, str], tuple[frozenset, datetime]] = {}
 
 
 def sans_donnees():
@@ -323,7 +335,7 @@ async def ecrire_compos(
     maintenant = datetime.now(UTC)
     blocs = brut.get("lineups") or {}
     statut = brut.get("lineup_status")
-    type_compo = type_de_compo(brut, coup_envoi, maintenant)
+    type_du_match = type_de_compo(brut, coup_envoi, maintenant)
     # Rattrapage d'apres match : l'heure de Bzzoiro est la seule disponible.
     publie = maintenant if coup_envoi is not None else _parse_date(brut.get("updated_at"))
 
@@ -333,6 +345,22 @@ async def ecrire_compos(
         titulaires = bloc.get("players") or []
         if not titulaires:
             continue
+
+        type_compo = type_du_match
+        if coup_envoi is not None and est_confirmee(brut):
+            stable = onze_stable(fixture_id, cote, titulaires, coup_envoi, maintenant)
+            if type_compo == "official" and not stable:
+                # Une officielle deja affichee que Bzzoiro vient de changer est
+                # corrigee tout de suite : la garder montrerait un onze perime.
+                deja_officielle = (await session.execute(
+                    select(TeamLineup.id).where(
+                        TeamLineup.fixture_id == fixture_id,
+                        TeamLineup.team == nom_equipe,
+                        TeamLineup.lineup_type == "official",
+                    )
+                )).scalar_one_or_none()
+                if deja_officielle is None or len(titulaires) != 11:
+                    type_compo = "bzzoiro"
 
         existante = (await session.execute(
             select(TeamLineup).where(
@@ -397,6 +425,35 @@ async def ecrire_compos(
     return ecrites
 
 
+def onze_stable(
+    fixture_id: int,
+    cote: str,
+    titulaires: list[dict[str, Any]],
+    coup_envoi: datetime,
+    maintenant: datetime,
+) -> bool:
+    """Vrai si ce onze "confirmed" peut etre affiche comme officiel.
+
+    A appeler a chaque lecture d'un onze "confirmed", y compris avant H-65 :
+    c'est ce qui permet de reconnaitre un onze anterieur a l'annonce des clubs.
+    """
+    onze = frozenset(j.get("id") or j.get("name") for j in titulaires)
+    cle = (fixture_id, cote)
+    connu = _ONZE_CONFIRME.get(cle)
+    if connu is None or connu[0] != onze:
+        connu = (onze, maintenant)
+        _ONZE_CONFIRME[cle] = connu
+    if maintenant >= coup_envoi:
+        # Match commence : c'est le onze aligne.
+        return True
+    if len(titulaires) != 11:
+        return False
+    vu_depuis = connu[1]
+    if coup_envoi - vu_depuis > SEUIL_OFFICIELLE:
+        return coup_envoi - maintenant <= SEUIL_CONFIRMEE_PRECOCE
+    return maintenant - vu_depuis >= DUREE_STABLE
+
+
 # ── Orchestration ───────────────────────────────────────────────────────────
 
 
@@ -454,6 +511,9 @@ async def sync_avant_match(
     for fid, quand in list(_DERNIERE_SANS_COMPO.items()):
         if maintenant - quand > timedelta(days=4):
             del _DERNIERE_SANS_COMPO[fid]
+    for cle, (_, vu) in list(_ONZE_CONFIRME.items()):
+        if maintenant - vu > timedelta(days=4):
+            del _ONZE_CONFIRME[cle]
 
     logger.info(
         "Compos avant match : %d matchs interroges, %d compos ecrites",
