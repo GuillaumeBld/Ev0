@@ -30,6 +30,7 @@ from app.pricing.assist import (
     calculate_supersub_prob_assist,
 )
 from app.pricing.goalscorer import calculate_supersub_prob
+from app.pricing.penalties import PART_XG_PENALTY, SEUIL_TIREUR, parts_penalty, poser_penalties
 from app.pricing.postes_reels import PRIOR_XA_REEL, PRIOR_XG_REEL, poser_postes_reels
 from app.services.competitions import (
     SELECTION_COMPETITION_IDS,
@@ -198,10 +199,14 @@ class PlayerShare:
     expected_minutes: float
     matches_played: int
     is_pen_taker: bool = False
-    # Part du xG d'equipe reservee au penalty (0 si aucun tireur parmi les
-    # postes). Le xG du marche compte deja les penalties : on les retire du
-    # jeu ouvert au lieu de les ajouter par-dessus.
+    # Fraction du xG d'equipe reservee aux penalties (posee par marquer_tireur).
+    # Le xG du marche compte deja les penalties : on les retire du jeu ouvert
+    # au lieu de les ajouter par-dessus.
     reserve_penalty: float = 0.0
+    # Probabilite que ce joueur tire le penalty de son equipe.
+    part_penalty: float = 0.0
+    # Penalties deja tires, ponderes par anciennete (penalties.poser_penalties).
+    pen_historique: float = 0.0
     npxg_per_90: float = 0.0
     xa_per_90: float = 0.0
     xgchain_per_90: float = 0.0
@@ -803,6 +808,7 @@ def compute_player_shares(
             poids_mesure_goal=round(poids_xg, 4),
             poids_mesure_assist=round(poids_xa, 4),
             stats_season=p.get("stats_season"),
+            pen_historique=p.get("pen_historique") or 0.0,
         ))
 
     # Pass 3 — normalisation sur les 11 postes, multiplicateurs compris
@@ -848,17 +854,34 @@ def _famille(position: str | None) -> str:
     return "MIL"
 
 
-def marquer_tireur(shares: list[PlayerShare], pen_id: int | None, postes: set[int] | None = None) -> None:
-    """Designe le tireur de penalty et reserve sa part dans le xG d'equipe.
+def _uniques(*listes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Chaque dict joueur une seule fois : le retrait des penalties modifie sur place."""
+    return list({id(p): p for liste in listes for p in liste}.values())
 
-    La reserve n'est prise que si le tireur occupe un des postes (`postes`,
-    tous les joueurs fournis si None) : sinon personne sur le terrain ne tire.
+
+def marquer_tireur(shares: list[PlayerShare], pen_id: int | None, postes: set[int] | None = None) -> None:
+    """Repartit les penalties de l'equipe entre les joueurs.
+
+    Tireur designe (`pen_id`) : il les prend tous. Sinon chacun recoit sa
+    probabilite de tirer, d'apres les penalties deja tires et, a defaut, son
+    poids de buteur. Les `postes` (tous les joueurs si None) totalisent 1.
     """
-    ids = postes if postes is not None else {s.player_id for s in shares}
-    reserve = PEN_CONVERSION * PENS_PER_MATCH if pen_id is not None and pen_id in ids else 0.0
+    ids = {s.player_id for s in shares}
+    postes = ids if postes is None else postes & ids
+    poids = {s.player_id: s.npxg_share * _multiplicateur_but(s) for s in shares}
+    historique = {s.player_id: s.pen_historique for s in shares}
+    parts = parts_penalty(historique, poids, postes)
+    if pen_id is not None and pen_id in ids:
+        if pen_id in postes:
+            parts = {}
+        parts[pen_id] = 1.0
     for s in shares:
-        s.is_pen_taker = s.player_id == pen_id
-        s.reserve_penalty = reserve
+        s.part_penalty = parts.get(s.player_id, 0.0)
+        s.reserve_penalty = PART_XG_PENALTY if parts else 0.0
+        if pen_id is not None:
+            s.is_pen_taker = s.player_id == pen_id
+        else:
+            s.is_pen_taker = s.pen_historique > 0 and s.part_penalty >= SEUIL_TIREUR
 
 
 def detect_penalty_taker(players: list[dict[str, Any]]) -> int | None:
@@ -905,16 +928,18 @@ def allocate_player(
 
     # ── Goalscorer ────────────────────────────────────────────────
     finishing_mult = _multiplicateur_but(share)
-    xg_jeu = max(team_match_xg - share.reserve_penalty, 0.0)
+    xg_jeu = team_match_xg * (1.0 - share.reserve_penalty)
     lambda_open_play = share.npxg_share * xg_jeu * finishing_mult
-    lambda_penalty = PEN_CONVERSION * PENS_PER_MATCH if is_pen_taker else 0.0
+    # Sans repartition (appel direct), le tireur designe prend tout.
+    part_pen = share.part_penalty if share.reserve_penalty > 0 else float(is_pen_taker)
+    lambda_penalty = part_pen * PART_XG_PENALTY * team_match_xg
 
     # Part nulle du xG d'equipe = aucune statistique exploitable. Le plancher
     # qui suit (0.001) protege d'une division par zero ; il ne doit JAMAIS
     # servir de prix. Normalise a 90 minutes il produisait une cote d'allure
     # serieuse sortie de nulle part : 11.62 buteur, 362 recommandations sur
     # les 30 jours au 06/11/2026 — toutes avec lambda au plancher.
-    has_signal_goal = share.npxg_share > 0.0 or is_pen_taker
+    has_signal_goal = share.npxg_share > 0.0 or part_pen > 0.0
 
     # Lambda du poste sur 90 minutes (brut, avant plancher), puis celui du
     # joueur seul sur ses minutes. Le plancher (0.001) protege d'une division
@@ -1875,6 +1900,9 @@ async def load_match_pricing(
     await _enrichir_rythme_carriere(db, home_players_db + away_players_db)
     await poser_postes_reels(db, home_players_db, home_bzz_team_id)
     await poser_postes_reels(db, away_players_db, away_bzz_team_id)
+    # Apres la carriere : le onze de la compo partage ces memes dicts, sauf en CDM.
+    await poser_penalties(db, _uniques(
+        home_players_db, away_players_db, home_players_for_lineup, away_players_for_lineup))
 
     home_shares = compute_player_shares(home_players_db, home_team, lambda_team=home_match_xg)
     away_shares = compute_player_shares(away_players_db, away_team, lambda_team=away_match_xg)

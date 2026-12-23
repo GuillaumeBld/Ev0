@@ -36,7 +36,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.pricing.assist import ASSIST_GOAL_RATE
-from app.pricing.career_blend import blended_rhythm
+from app.pricing.career_blend import MIN_SEASON_MINUTES, blended_rhythm
+from app.pricing.penalties import poser_penalties
 from app.pricing.postes_reels import poser_postes_reels
 from app.pricing.team_xg import (
     MIN_LINEUP_STARTERS,
@@ -107,8 +108,13 @@ async def _apply_blended_rhythm(
         q = dict(p)
         rhythm = await blended_rhythm(db, p["player_id"])
         if rhythm is not None:
-            q["npxg_per_90"] = rhythm.goal_rate_per_90
-            q["xg_per_90"] = rhythm.goal_rate_per_90
+            but = rhythm.goal_rate_per_90
+            pen_xg = p.get("pen_xg_saison") or 0.0
+            if pen_xg and rhythm.goal_n90 and (p.get("minutes_played") or 0) >= MIN_SEASON_MINUTES:
+                # Penalties de la saison en cours (poids 1 dans le mélange) retirés.
+                but = max(1e-6, but - pen_xg / rhythm.goal_n90)
+            q["npxg_per_90"] = but
+            q["xg_per_90"] = but
             q["xa_per_90"] = rhythm.assist_rate_per_90
             q["carriere_xa_per_90"] = rhythm.assist_rate_per_90
             q["assist_n90"] = rhythm.assist_n90
@@ -205,6 +211,7 @@ async def compute_beta_allocations(
 
     await poser_postes_reels(db, home_players_db, home_bzz_team_id)
     await poser_postes_reels(db, away_players_db, away_bzz_team_id)
+    await poser_penalties(db, home_players_db + away_players_db)
 
     home_players_beta, home_ids_with_career = await _apply_blended_rhythm(db, home_players_db)
     away_players_beta, away_ids_with_career = await _apply_blended_rhythm(db, away_players_db)
