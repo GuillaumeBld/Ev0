@@ -7,6 +7,9 @@ LES MINUTES GOUVERNENT. Pour chaque recommandation d'un match termine :
   3. minutes > 0 mais buts pas encore ingeres          -> en attente
   4. aucune donnee de minutes                          -> en attente
 
+Un pari "avec sub" (market_type supersub) est aussi GAGNE si le remplacant du
+joueur marque : voir `remplacants`.
+
 L'ordre compte : un remplacant jamais entre est ANNULE, jamais PERDU. Sa
 mise est rendue. Trancher sur les buts avant de regarder les minutes
 inscrivait au registre des pertes qui n'avaient pas eu lieu.
@@ -23,18 +26,25 @@ trancher gagne/perdu : regler sur des buts partiels marque PERDU des paris
 gagnants, constate le 09/07/2026 sur 151 matchs a 40 % de couverture.
 """
 
+import json
 import logging
 import unicodedata
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, text as sa_text
+from sqlalchemy import func as sa_func
+from sqlalchemy import or_, select
+from sqlalchemy import text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ingestion.bzzoiro.sync_incidents import SENTINEL_UNAVAILABLE_TYPE
+from app.models.autopilot import AutopilotDecision
+from app.models.bankroll import BankrollEntry
 from app.models.fixtures import Fixture
 from app.models.match_events import MatchEvent
 from app.models.player_match_minutes import PlayerMatchMinutes
 from app.models.recommendations import Recommendation
+from app.models.settings import UserSettings
 
 logger = logging.getLogger(__name__)
 
@@ -224,17 +234,275 @@ _MARKET_TO_EVENTS: dict[str, list[str]] = {
 # bet_type → event types (for standard/supersub recs that use bet_type, not market_type)
 _BET_TYPE_TO_EVENTS: dict[str, list[str]] = {
     "goal": ["goal", "penalty_goal"],
+    "goalscorer": ["goal", "penalty_goal"],
     "assist": ["assist"],
 }
+
+# Avant cette date, une reco "supersub" pouvait porter une cote SANS
+# remplacant (chaque cote produisait les deux recos) : on ne lui credite pas le
+# but du remplacant.
+_DEBUT_COTES_AVEC_SUB = datetime(2026, 11, 24, tzinfo=UTC)
+
+# Delai laisse a Bzzoiro pour publier les changements d'un match. Passe ce
+# delai, un pari "avec sub" dont le joueur n'a pas marque est regle sans eux.
+ATTENTE_CHANGEMENTS = timedelta(hours=6)
+
+
+@dataclass
+class Changement:
+    """Un changement : entrant et sortant, par identifiant et par nom."""
+
+    entrant: str
+    entrant_id: int | None
+    sortant: str
+    sortant_id: int | None
+
+
+def _entier(v) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def remplacants(
+    changements: list[Changement], pid: int | None, nom: str
+) -> list[tuple[int | None, str]]:
+    """Joueurs couverts par un pari "ou son remplacant" : (identifiant, nom).
+
+    La chaine est suivie jusqu'au bout (remplacant du remplacant). Un sortant
+    se reconnait a son identifiant ; a defaut (changements enregistres avant
+    que l'identifiant du sortant soit garde) a son nom, a condition qu'un seul
+    sortant du match y corresponde.
+    """
+    couverts: list[tuple[int | None, str]] = []
+    a_suivre: list[tuple[int | None, str]] = [(pid, nom)]
+    restants = list(changements)
+    while a_suivre:
+        cid, cnom = a_suivre.pop()
+        trouves = [
+            c for c in restants
+            if cid is not None and c.sortant_id is not None and c.sortant_id == cid
+        ]
+        if not trouves:
+            trouves = [
+                c for c in restants
+                if (cid is None or c.sortant_id is None) and _names_match(c.sortant, cnom)
+            ]
+            if len(trouves) > 1:
+                continue  # homonymes : on ne credite pas au hasard
+        for c in trouves:
+            restants.remove(c)
+            couverts.append((c.entrant_id, c.entrant))
+            a_suivre.append((c.entrant_id, c.entrant))
+    return couverts
+
+
+@dataclass
+class Verdict:
+    """`resultat` : won / lost / void, ou None (en attente).
+
+    `bloque` : l'attente vient d'une donnee manquante, a signaler si elle dure.
+    """
+
+    resultat: str | None
+    motif: str = ""
+    bloque: bool = False
+
+
+class Regleur:
+    """Seul juge du resultat d'une reco : reglement, historique, autopilot.
+
+    Garde en memoire les donnees de chaque match ; a creer par passage.
+    """
+
+    def __init__(self, db: AsyncSession, maintenant: datetime | None = None):
+        self.db = db
+        self.maintenant = maintenant or datetime.now(UTC)
+        self._minutes: dict[int, dict[str, float] | None] = {}
+        self._minutes_id: dict[int, dict[int, float] | None] = {}
+        self._couverture: dict[int, dict] = {}
+        self._evenements: dict[tuple, list] = {}
+        self._changements: dict[int, list[Changement]] = {}
+
+    async def _couverture_du_match(self, fixture) -> dict:
+        if fixture.id not in self._couverture:
+            res = await self.db.execute(
+                select(MatchEvent.event_type, sa_func.count())
+                .where(MatchEvent.fixture_id == fixture.id)
+                .group_by(MatchEvent.event_type)
+            )
+            counts = dict(res.all())
+            self._couverture[fixture.id] = {
+                "types": set(counts),
+                "goals": sum(counts.get(t, 0) for t in ("goal", "own_goal", "penalty_goal")),
+            }
+        return self._couverture[fixture.id]
+
+    async def _evenements_du_match(self, fixture, types: list[str]) -> list:
+        cle = (fixture.id, tuple(types))
+        if cle not in self._evenements:
+            res = await self.db.execute(
+                select(MatchEvent).where(
+                    MatchEvent.fixture_id == fixture.id,
+                    MatchEvent.event_type.in_(types),
+                )
+            )
+            self._evenements[cle] = list(res.scalars().all())
+        return self._evenements[cle]
+
+    async def _changements_du_match(self, fixture) -> list[Changement]:
+        if fixture.id not in self._changements:
+            self._changements[fixture.id] = [
+                Changement(
+                    entrant=ev.player_name,
+                    entrant_id=_entier(ev.player_id),
+                    sortant=ev.related_player_name,
+                    sortant_id=_entier(ev.related_player_id),
+                )
+                for ev in await self._evenements_du_match(fixture, ["substitution"])
+                if ev.related_player_name
+            ]
+        return self._changements[fixture.id]
+
+    async def verdict(self, rec, fixture) -> Verdict:
+        market = rec.market_type.value if hasattr(rec.market_type, "value") else str(rec.market_type)
+        if market == "h2h":
+            return self._verdict_h2h(rec, fixture)
+
+        if market in ("standard", "supersub"):
+            bet = rec.bet_type.value if hasattr(rec.bet_type, "value") else str(rec.bet_type)
+            types = _BET_TYPE_TO_EVENTS.get(bet, ["goal", "penalty_goal"])
+        else:
+            types = _MARKET_TO_EVENTS.get(market)
+        if types is None:
+            logger.warning("auto_settle: unknown market_type '%s' for rec %d", market, rec.id)
+            return Verdict(None, "marche inconnu")
+
+        # --- Minutes jouees : qui a joue, qui n'a pas joue ---
+        # C'est la donnee qui separe un PERDU d'un ANNULE.
+        pid = _id_joueur(rec)
+        if pid is not None:
+            # Reco avec identifiant : minutes cherchees par id, jamais par nom.
+            if fixture.id not in self._minutes_id:
+                self._minutes_id[fixture.id] = await _minutes_du_match_par_id(self.db, fixture)
+            minutes_par_id = self._minutes_id[fixture.id]
+            minutes_joueur = None if minutes_par_id is None else minutes_par_id.get(pid, 0.0)
+        else:
+            minutes_par_id = None
+            if fixture.id not in self._minutes:
+                self._minutes[fixture.id] = await _minutes_du_match(self.db, fixture)
+            minutes_joueur = _minutes_du_joueur(self._minutes[fixture.id], rec.player_name)
+
+        # Couverture complete = nb d'events "but" == score du match. Regler sur
+        # des events partiels marque PERDU des paris gagnants (constate le
+        # 09/07 : ~40% de couverture sur 151 fixtures).
+        couverture = await self._couverture_du_match(fixture)
+        complet = (
+            fixture.home_score is not None
+            and fixture.away_score is not None
+            and couverture["goals"] == fixture.home_score + fixture.away_score
+        )
+
+        # Incidents definitivement indisponibles : resultat inverifiable.
+        if not complet and SENTINEL_UNAVAILABLE_TYPE in couverture["types"]:
+            return Verdict("void", "incidents indisponibles")
+
+        # LES MINUTES GOUVERNENT, AVANT TOUTE LECTURE DES BUTS : un joueur qui
+        # n'est pas entre (ou hors du groupe) n'a pas perdu, sa mise est rendue.
+        if minutes_joueur is not None and minutes_joueur <= 0:
+            return Verdict("void", "aucune minute jouee")
+
+        # Buts pas encore la : on attend, plutot que de marquer PERDU un pari
+        # peut-etre gagnant.
+        if not complet:
+            return Verdict(None, "buts pas encore ingeres", bloque=True)
+
+        marqueurs = await self._evenements_du_match(fixture, types)
+        if pid is not None:
+            gagne = any(ev.player_id == pid for ev in marqueurs)
+        else:
+            gagne = any(_names_match(ev.player_name, rec.player_name) for ev in marqueurs)
+        if gagne:
+            return Verdict("won", "joueur")
+
+        # --- Pari "ou son remplacant" : le but de l'entrant compte ---
+        avec_sub = market == "supersub" and not (
+            isinstance(rec.generated_utc, datetime)
+            and rec.generated_utc < _DEBUT_COTES_AVEC_SUB
+        )
+        changements: list[Changement] = []
+        if avec_sub and marqueurs:
+            changements = await self._changements_du_match(fixture)
+            for rid, rnom in remplacants(changements, pid, rec.player_name):
+                for ev in marqueurs:
+                    if rid is not None and ev.player_id is not None:
+                        if ev.player_id == rid:
+                            return Verdict("won", f"remplacant {rnom}")
+                    elif _names_match(ev.player_name, rnom):
+                        return Verdict("won", f"remplacant {rnom}")
+
+        if pid is not None:
+            # Impossible de conclure PERDU par id (evenement sans identifiant,
+            # ou identifiant hors des minutes du match), et pas de repli
+            # silencieux sur le nom.
+            sans_id = any(ev.player_id is None for ev in marqueurs)
+            hors_groupe = minutes_par_id is not None and any(
+                ev.player_id is not None and ev.player_id not in minutes_par_id
+                for ev in marqueurs
+            )
+            if sans_id or hors_groupe:
+                return Verdict(None, "identifiant d'un marqueur inconnu", bloque=True)
+
+        # Un but prouve la participation : GAGNE se tranche sans les minutes.
+        # PERDU, non : il faut avoir etabli que le joueur a joue.
+        if minutes_joueur is None:
+            return Verdict(None, "minutes inconnues", bloque=True)
+
+        # Aucun changement publie : son remplacant a peut-etre marque.
+        if (
+            avec_sub and marqueurs and not changements
+            and isinstance(fixture.kickoff_utc, datetime)
+            and self.maintenant < fixture.kickoff_utc + ATTENTE_CHANGEMENTS
+        ):
+            return Verdict(None, "changements pas encore publies")
+
+        return Verdict("lost")
+
+    def _verdict_h2h(self, rec, fixture) -> Verdict:
+        if (
+            fixture.kickoff_utc is not None
+            and self.maintenant < fixture.kickoff_utc + _H2H_SETTLE_DELAY
+        ):
+            return Verdict(None, "score pas encore stabilise")
+        hs, as_ = fixture.home_score, fixture.away_score
+        if hs is None or as_ is None:
+            return Verdict(None, "score inconnu", bloque=True)
+
+        outcome = rec.player_name  # nom d'equipe ou "Nul"
+        if _normalize_name(outcome) in ("nul", "draw", "x"):
+            gagne = hs == as_
+        elif _names_match(outcome, fixture.home_team or ""):
+            gagne = hs > as_
+        elif _names_match(outcome, fixture.away_team or ""):
+            gagne = as_ > hs
+        else:
+            logger.warning(
+                "auto_settle: h2h rec %d — cannot match outcome '%s' to '%s' vs '%s'",
+                rec.id, outcome, fixture.home_team, fixture.away_team,
+            )
+            return Verdict(None, "issue non reconnue")
+        return Verdict("won" if gagne else "lost", f"score {hs}-{as_}")
+
+
+def pnl_du(resultat: str, cote: float, mise: float = 10.0) -> float:
+    if resultat == "won":
+        return round(mise * (cote - 1), 2)
+    return -mise if resultat == "lost" else 0.0
 
 
 async def settle_approved_recommendations(db: AsyncSession) -> dict:
     """Regle les recommandations approuvees des matchs termines.
 
-    Les minutes jouees decident ANNULE ; les buts decident GAGNE/PERDU.
     Rend un dict : settled, won, lost, void, stuck_fixture_ids.
     """
-    # 1. Find all approved recs with result=None + finished fixture
     stmt = (
         select(Recommendation, Fixture)
         .join(Fixture, Recommendation.fixture_id == Fixture.id)
@@ -246,267 +514,96 @@ async def settle_approved_recommendations(db: AsyncSession) -> dict:
     )
     rows = (await db.execute(stmt)).all()
 
-    if not rows:
-        logger.info("auto_settle: no unsettled approved recs with finished fixtures")
-        return {"settled": 0, "won": 0, "lost": 0, "void": 0, "stuck_fixture_ids": []}
-
-    logger.info("auto_settle: %d recs to settle", len(rows))
-
-    # fixture_id -> {nom: minutes}, ou None si le match n'a aucune donnee
-    _minutes_cache: dict[int, dict[str, float] | None] = {}
-    # event_types distincts par fixture (set vide = aucun event synchronisé)
-    _events_cache: dict[int, set] = {}
-    # fixture_id -> {player_api_id: minutes} (recos portant un player_id)
-    _minutes_id_cache: dict[int, dict[int, float] | None] = {}
-    _id_warned: set[int] = set()  # un avertissement par fixture et par passage
-
-    settled = 0
-    won_count = 0
-    lost_count = 0
-    void_count = 0
-    stuck_fixture_ids: set[int] = set()
+    bilan = {"won": 0, "lost": 0, "void": 0}
+    bloques: set[int] = set()
+    regleur = Regleur(db)
     for rec, fixture in rows:
-        market = rec.market_type.value if hasattr(rec.market_type, "value") else str(rec.market_type)
-
-        # ── H2H: settle against match score ────────────────────────────────────
-        if market == "h2h":
-            if (
-                fixture.kickoff_utc is not None
-                and datetime.now(UTC) < fixture.kickoff_utc + _H2H_SETTLE_DELAY
-            ):
-                logger.debug(
-                    "auto_settle: h2h rec %d — score not settled yet (kickoff %s), skipping",
-                    rec.id, fixture.kickoff_utc,
-                )
-                continue
-            if fixture.home_score is None or fixture.away_score is None:
-                stuck_fixture_ids.add(fixture.id)
-                logger.debug(
-                    "auto_settle: h2h rec %d — fixture %d has no score yet, skipping",
-                    rec.id, fixture.id,
-                )
-                continue
-
-            outcome = rec.player_name  # team name or "Nul"
-            hs, as_ = fixture.home_score, fixture.away_score
-
-            if _normalize_name(outcome) in ("nul", "draw", "x"):
-                won = hs == as_
-            elif _names_match(outcome, fixture.home_team or ""):
-                won = hs > as_
-            elif _names_match(outcome, fixture.away_team or ""):
-                won = as_ > hs
-            else:
-                logger.warning(
-                    "auto_settle: h2h rec %d — cannot match outcome '%s' to '%s' vs '%s'",
-                    rec.id, outcome, fixture.home_team, fixture.away_team,
-                )
-                continue
-
-            result = "won" if won else "lost"
-            pnl = round(10.0 * (rec.best_odds - 1), 2) if won else -10.0
-            rec.result = result
-            rec.pnl = pnl
-            rec.settled_utc = datetime.now(UTC)
-            settled += 1
-            if won:
-                won_count += 1
-            else:
-                lost_count += 1
-            logger.info(
-                "auto_settle: h2h rec %d (%s) → %s (score %d-%d) pnl=%.2f",
-                rec.id, outcome, result, hs, as_, pnl,
-            )
+        v = await regleur.verdict(rec, fixture)
+        if v.resultat is None:
+            if v.bloque:
+                bloques.add(fixture.id)
+            logger.debug("auto_settle: reco %d en attente (%s)", rec.id, v.motif)
             continue
-
-        # ── Standard / Supersub: use bet_type to find event types ──────────────
-        if market in ("standard", "supersub"):
-            bet = rec.bet_type.value if hasattr(rec.bet_type, "value") else str(rec.bet_type)
-            event_types = _BET_TYPE_TO_EVENTS.get(bet, ["goal", "penalty_goal"])
-        else:
-            event_types = _MARKET_TO_EVENTS.get(market)
-
-        if event_types is None:
-            logger.warning("auto_settle: unknown market_type '%s' for rec %d", rec.market_type, rec.id)
-            continue
-
-        # --- Minutes jouees : qui a joue, qui n'a pas joue ---
-        # C'est la donnee qui separe un PERDU d'un ANNULE. Elle gouverne le
-        # reglement avant toute lecture des buts : un joueur qui n'est pas
-        # entre n'a pas perdu son pari, sa mise est rendue.
-        pid = _id_joueur(rec)
-        if pid is not None:
-            # Reco avec identifiant : minutes cherchees par id, jamais par nom.
-            if fixture.id not in _minutes_id_cache:
-                _minutes_id_cache[fixture.id] = await _minutes_du_match_par_id(db, fixture)
-            minutes_par_id = _minutes_id_cache[fixture.id]
-            minutes_joueur = None if minutes_par_id is None else minutes_par_id.get(pid, 0.0)
-        else:
-            if fixture.id not in _minutes_cache:
-                _minutes_cache[fixture.id] = await _minutes_du_match(db, fixture)
-            minutes_du_match = _minutes_cache[fixture.id]
-            minutes_joueur = _minutes_du_joueur(minutes_du_match, rec.player_name)
-
-        # --- Load MatchEvents (types + nb d'events "but") ---
-        if fixture.id not in _events_cache:
-            from sqlalchemy import func as sa_func
-
-            ev_res = await db.execute(
-                select(MatchEvent.event_type, sa_func.count())
-                .where(MatchEvent.fixture_id == fixture.id)
-                .group_by(MatchEvent.event_type)
-            )
-            counts = dict(ev_res.all())
-            _events_cache[fixture.id] = {
-                "types": set(counts),
-                "goals": sum(counts.get(t, 0) for t in ("goal", "own_goal", "penalty_goal")),
-            }
-
-        ev_info = _events_cache[fixture.id]
-        fixture_event_types = ev_info["types"]
-
-        # Couverture events complète = nb d'events "but" == score du match.
-        # Régler WON/LOST sur des events partiels marque LOST des paris
-        # gagnants (constaté le 09/07 : ~40% de couverture sur 151 fixtures).
-        events_complete = (
-            fixture.home_score is not None
-            and fixture.away_score is not None
-            and ev_info["goals"] == fixture.home_score + fixture.away_score
+        rec.result = v.resultat
+        rec.pnl = pnl_du(v.resultat, rec.best_odds)
+        rec.settled_utc = datetime.now(UTC)
+        bilan[v.resultat] += 1
+        logger.info(
+            "auto_settle: rec %d (%s %s) → %s %s pnl=%.2f",
+            rec.id, rec.player_name, rec.market_type, v.resultat, v.motif, rec.pnl,
         )
 
-        # Incidents définitivement indisponibles (404 Bzzoiro) et couverture
-        # incomplète : impossible de vérifier le résultat → VOID plutôt que
-        # LOST ou blocage éternel.
-        if not events_complete and SENTINEL_UNAVAILABLE_TYPE in fixture_event_types:
-            rec.result = "void"
-            rec.pnl = 0.0
-            rec.settled_utc = datetime.now(UTC)
-            settled += 1
-            void_count += 1
-            logger.info(
-                "auto_settle: rec %d (%s %s) → VOID (incidents indisponibles pour fixture %d)",
-                rec.id, rec.player_name, rec.market_type, fixture.id,
-            )
-            continue
-
-        has_events = events_complete
-
-        # LES MINUTES GOUVERNENT, AVANT TOUTE LECTURE DES BUTS.
-        #
-        # Un joueur qui n'est pas entre n'a pas perdu son pari : sa mise est
-        # rendue. Marquer PERDU un remplacant non utilise inscrit une perte
-        # qui n'a jamais eu lieu.
-        #
-        # Le cas s'applique aussi quand le joueur ne figure pas du tout dans
-        # les minutes du match alors que le match en a : il n'etait pas dans
-        # le groupe (`_minutes_du_joueur` rend 0.0 dans ce cas).
-        #
-        # Minutes inconnues (le match n'a aucune donnee) : on ne tranche pas
-        # ici, les branches suivantes laissent la reco en attente plutot que
-        # de supposer qu'il a joue.
-        if minutes_joueur is not None and minutes_joueur <= 0:
-            rec.result = "void"
-            rec.pnl = 0.0
-            rec.settled_utc = datetime.now(UTC)
-            settled += 1
-            void_count += 1
-            logger.info(
-                "auto_settle: rec %d (%s %s) → VOID (%.0f minute jouee)",
-                rec.id, rec.player_name, rec.market_type, minutes_joueur,
-            )
-            continue
-
-        if has_events:
-            all_events_result = await db.execute(
-                select(MatchEvent).where(
-                    MatchEvent.fixture_id == fixture.id,
-                    MatchEvent.event_type.in_(event_types),
-                )
-            )
-            fixture_events = all_events_result.scalars().all()
-            if pid is not None:
-                won = any(ev.player_id == pid for ev in fixture_events)
-                if not won:
-                    sans_id = any(ev.player_id is None for ev in fixture_events)
-                    minutes_par_id = _minutes_id_cache.get(fixture.id)
-                    id_hors_groupe = minutes_par_id is not None and any(
-                        ev.player_id is not None and ev.player_id not in minutes_par_id
-                        for ev in fixture_events
-                    )
-                    if sans_id or id_hors_groupe:
-                        # Impossible de conclure PERDU par id (evenement sans
-                        # identifiant, ou identifiant hors des minutes du
-                        # match), et pas de repli silencieux sur le nom.
-                        if fixture.id not in _id_warned:
-                            _id_warned.add(fixture.id)
-                            logger.warning(
-                                "auto_settle: fixture %d — evenements %s : "
-                                "recos par identifiant laissees en attente",
-                                fixture.id,
-                                "sans identifiant joueur" if sans_id
-                                else "dont l'identifiant est absent des minutes",
-                            )
-                        stuck_fixture_ids.add(fixture.id)
-                        continue
-            else:
-                won = any(_names_match(ev.player_name, rec.player_name) for ev in fixture_events)
-
-            # Un but prouve la participation : GAGNE se tranche sans les
-            # minutes. PERDU, non -- il faut avoir etabli que le joueur a
-            # joue, sinon on inscrit une perte pour un joueur peut-etre
-            # jamais entre. Minutes inconnues et pas de but : on attend.
-            if not won and minutes_joueur is None:
-                logger.debug(
-                    "auto_settle: reco %d (%s) sans but et minutes inconnues — "
-                    "laissee en attente plutot que marquee PERDU",
-                    rec.id, rec.player_name,
-                )
-                stuck_fixture_ids.add(fixture.id)
-                continue
-
-            result = "won" if won else "lost"
-            pnl = round(10.0 * (rec.best_odds - 1), 2) if won else -10.0
-
-            rec.result = result
-            rec.pnl = pnl
-            rec.settled_utc = datetime.now(UTC)
-            settled += 1
-            if won:
-                won_count += 1
-            else:
-                lost_count += 1
-
-            logger.info(
-                "auto_settle: rec %d (%s %s) → %s pnl=%.2f",
-                rec.id, rec.player_name, rec.market_type, result, pnl,
-            )
-
-        elif minutes_joueur is not None:
-            # Le joueur a joue (le cas 0 minute a deja ete tranche plus haut)
-            # mais les buts ne sont pas encore la : on attend la synchro des
-            # incidents plutot que de marquer PERDU un pari peut-etre gagnant.
-            logger.debug(
-                "auto_settle: fixture %d a les minutes mais pas les buts — "
-                "reco %d laissee en attente",
-                fixture.id, rec.id,
-            )
-            stuck_fixture_ids.add(fixture.id)
-
-        else:
-            # Ni buts ni minutes : rien ne permet de trancher, on laisse
-            # courir. Supposer qu'il a joue marquerait PERDU a tort.
-            logger.debug(
-                "auto_settle: aucune donnee pour fixture %d (%s vs %s) — ignoree",
-                fixture.id, fixture.home_team, fixture.away_team,
-            )
-            stuck_fixture_ids.add(fixture.id)
-
-    await db.commit()
-    logger.info("auto_settle: committed %d settlements", settled)
+    if rows:
+        await db.commit()
+    logger.info("auto_settle: %d recos lues, %s", len(rows), bilan)
     return {
-        "settled": settled,
-        "won": won_count,
-        "lost": lost_count,
-        "void": void_count,
-        "stuck_fixture_ids": list(stuck_fixture_ids),
+        "settled": sum(bilan.values()),
+        **bilan,
+        "stuck_fixture_ids": list(bloques),
     }
+
+
+# Cle posee dans user_settings une fois la reprise faite.
+CLE_REPRISE = "settlement_reprise_perdus_v1"
+
+
+async def reprendre_les_perdus(db: AsyncSession) -> dict | None:
+    """Rejuge UNE FOIS les paris inscrits PERDU a tort.
+
+    Jusqu'au 23/12/2026, le but du remplacant n'etait pas compte et l'autopilot
+    inscrivait PERDU sur tout 1N2 et tout pari joueur (10 690 paris, 0 gagne).
+    Ne touche que les PERDU, jamais un resultat saisi a la main (il a une ligne
+    `bet_settled` au bankroll). None si la reprise a deja eu lieu.
+    """
+    fait = await db.execute(select(UserSettings).where(UserSettings.key == CLE_REPRISE))
+    if fait.scalar_one_or_none() is not None:
+        return None
+
+    a_la_main = select(BankrollEntry.recommendation_id).where(
+        BankrollEntry.entry_type == "bet_settled",
+        BankrollEntry.recommendation_id.isnot(None),
+    )
+    decision_perdue = select(AutopilotDecision.recommendation_id).where(
+        AutopilotDecision.result == "lost",
+        AutopilotDecision.recommendation_id.isnot(None),
+    )
+    rows = (await db.execute(
+        select(Recommendation, Fixture)
+        .join(Fixture, Recommendation.fixture_id == Fixture.id)
+        .where(
+            Fixture.status == "finished",
+            or_(Recommendation.result == "lost", Recommendation.id.in_(decision_perdue)),
+            Recommendation.id.not_in(a_la_main),
+        )
+    )).all()
+
+    decisions: dict[int, list] = {}
+    for d in (await db.execute(
+        select(AutopilotDecision).where(
+            AutopilotDecision.result == "lost",
+            AutopilotDecision.recommendation_id.isnot(None),
+        )
+    )).scalars().all():
+        decisions.setdefault(d.recommendation_id, []).append(d)
+
+    regleur = Regleur(db)
+    bilan = {"relus": len(rows), "won": 0, "void": 0, "decisions": 0}
+    for rec, fixture in rows:
+        v = await regleur.verdict(rec, fixture)
+        if v.resultat not in ("won", "void"):
+            continue
+        if rec.result == "lost":
+            rec.result = v.resultat
+            rec.pnl = pnl_du(v.resultat, rec.best_odds)
+            bilan[v.resultat] += 1
+        for d in decisions.get(rec.id, []):
+            mise = d.stake or 0.0
+            d.result = v.resultat
+            d.pnl = pnl_du(v.resultat, d.best_odds or rec.best_odds or 1.0, mise)
+            d.reward = d.pnl / 1000.0
+            bilan["decisions"] += 1
+
+    db.add(UserSettings(key=CLE_REPRISE, value=json.dumps(bilan)))
+    await db.commit()
+    logger.info("auto_settle: reprise des perdus %s", bilan)
+    return bilan

@@ -28,6 +28,7 @@ class MatchEvent(Base, TimestampMixin):
 
     # Substitutions : player_name = entrant, related_player_name = sortant
     related_player_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    related_player_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # Relationships
     fixture = relationship("Fixture")

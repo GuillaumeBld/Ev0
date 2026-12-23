@@ -143,6 +143,7 @@ def _parse_incidents(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "event_type": "substitution",
                     "minute": minute,
                     "related_player_name": sortant,
+                    "related_player_id": inc.get("player_out_id"),
                 })
             else:
                 logger.warning(
@@ -219,6 +220,7 @@ async def _store_events(
                 event_type=ev["event_type"],
                 minute=ev.get("minute"),
                 related_player_name=ev.get("related_player_name"),
+                related_player_id=ev.get("related_player_id"),
             )
             .on_conflict_do_nothing(constraint="uq_match_event")
         )
@@ -270,6 +272,15 @@ async def sync_incidents(
                            WHERE e.fixture_id = f.id
                              AND e.event_type IN ('goal', 'own_goal', 'penalty_goal'))
                           <> f.home_score + f.away_score
+                  )
+                  -- Buts complets mais aucun changement publie : relu le soir
+                  -- du match, un pari "avec sub" en depend.
+                  OR (
+                      f.home_score + f.away_score > 0
+                      AND f.kickoff_utc > now() - interval '6 hours'
+                      AND NOT EXISTS (SELECT 1 FROM match_events e3
+                                      WHERE e3.fixture_id = f.id
+                                        AND e3.event_type = 'substitution')
                   )
               )
             ORDER BY f.kickoff_utc DESC

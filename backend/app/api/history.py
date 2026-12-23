@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api._badges import MatchBadges, badge_fields_for_fixtures
 from app.db import get_db
-from app.ingestion.auto_settle import settle_approved_recommendations
+from app.ingestion.auto_settle import Regleur, pnl_du, settle_approved_recommendations
 from app.models.bankroll import BankrollEntry
 from app.models.fixtures import Fixture
 from app.models.recommendations import Recommendation
@@ -173,16 +173,7 @@ async def get_autoflat_history(
     db: AsyncSession = Depends(get_db),
     limit: int = Query(500, le=1000),
 ):
-    """All recommendations treated as 10€ flat bets, result computed from MatchEvents."""
-    from app.models.match_events import MatchEvent
-
-    _market_to_event = {
-        "goalscorer": "goal",
-        "anytime_score": "goal",
-        "assist": "assist",
-        "anytime_assist": "assist",
-    }
-
+    """All recommendations treated as 10€ flat bets, jugees comme le reglement."""
     stmt = (
         select(Recommendation, Fixture)
         .join(Fixture, Recommendation.fixture_id == Fixture.id)
@@ -194,6 +185,7 @@ async def get_autoflat_history(
 
     badge_map = await badge_fields_for_fixtures(db, [fx for _, fx in rows])
 
+    regleur = Regleur(db)
     bets = []
     for rec, fixture in rows:
         fixture_name = f"{fixture.home_team} vs {fixture.away_team}"
@@ -202,21 +194,9 @@ async def get_autoflat_history(
         computed_pnl = rec.pnl
 
         if computed_result is None and fixture.status == "finished":
-            from app.ingestion.auto_settle import _names_match
-
-            event_type = _market_to_event.get(rec.market_type, rec.market_type)
-            ev = await db.execute(
-                select(MatchEvent).where(
-                    MatchEvent.fixture_id == fixture.id,
-                    MatchEvent.event_type == event_type,
-                )
-            )
-            won = any(
-                _names_match(e.player_name, rec.player_name)
-                for e in ev.scalars().all()
-            )
-            computed_result = "won" if won else "lost"
-            computed_pnl = round(10.0 * (rec.best_odds - 1) if won else -10.0, 2)
+            computed_result = (await regleur.verdict(rec, fixture)).resultat
+            if computed_result is not None:
+                computed_pnl = pnl_du(computed_result, rec.best_odds)
 
         display_status = computed_result if computed_result else "running"
 
