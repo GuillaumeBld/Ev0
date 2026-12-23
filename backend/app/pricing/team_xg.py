@@ -515,6 +515,15 @@ def _rappel_sans_xg(
 RAPPEL_SAISON_MATCHS: float = 15.0
 RAPPEL_POSTE_MATCHS: float = 7.0
 RAPPEL_POSTE_PASSE_MATCHS: float = 10.0
+# Passes cles de la saison dans le rythme passeur (voir _melanger_passes_cles).
+# Mesure du 23/12/2026 : sur trois saisons (2022-25, 4 205 passes decisives),
+# les passes cles meritent environ la moitie du poids a elles seules. Verifie sur
+# septembre-decembre 2026 (1 166 passes) : meilleure prevision sur les deux
+# moities de la periode. PASSES_PAR_PASSE_CLE met les deux rythmes a la meme
+# echelle (moyenne des joueurs a 10 matchs et plus).
+POIDS_PASSES_CLES: float = 0.40
+RAPPEL_PASSES_CLES_MATCHS: float = 3.0
+PASSES_PAR_PASSE_CLE: float = 0.10
 # Part des vrais buts dans le rythme de la saison, le reste venant du xG.
 POIDS_BUTS_REELS: float = 0.15
 # Poids de la forme (5 derniers matchs) dans le rythme buteur.
@@ -565,6 +574,21 @@ def rythme_buteur(p: dict[str, Any], minutes: float, minutes_xg: float) -> tuple
         taux = (1 - POIDS_BUTS_REELS) * taux + POIDS_BUTS_REELS * 90.0 * p["goals_total"] / minutes
     rythme, poids = _ramener(taux, minutes_xg / 90.0, repli, RAPPEL_SAISON_MATCHS)
     return rythme, poids + (1.0 - poids) * poids_passe
+
+
+def _melanger_passes_cles(taux: float, p: dict[str, Any], minutes: float) -> float:
+    """Rythme passeur, complete par les passes cles par 90 de la saison.
+
+    Une passe cle est bien plus frequente qu'une passe decisive : elle dit
+    plus vite qui cree. Son poids monte avec le nombre de matchs joues ; sans
+    passe cle renseignee, le rythme ne change pas.
+    """
+    cles = p.get("key_pass_per_90") or 0.0
+    if cles <= 0 or minutes <= 0:
+        return taux
+    n90 = minutes / 90.0
+    poids = POIDS_PASSES_CLES * n90 / (n90 + RAPPEL_PASSES_CLES_MATCHS)
+    return (1.0 - poids) * taux + poids * PASSES_PAR_PASSE_CLE * cles
 
 
 async def _enrichir_rythme_carriere(db: AsyncSession, players: list[dict[str, Any]]) -> None:
@@ -731,7 +755,7 @@ def compute_player_shares(
             if p.get("assist_n90") is not None:
                 blended_xa, poids_xa = _ramener(
                     carriere_xa, p["assist_n90"], _prior_passe(p), RAPPEL_POSTE_PASSE_MATCHS)
-        assist_weight = blended_xa
+        assist_weight = _melanger_passes_cles(blended_xa, p, mins)
 
         entries.append((p, exp_mins, goal_weight, assist_weight, poids_xg, poids_xa))
 

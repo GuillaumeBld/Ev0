@@ -1,5 +1,5 @@
 """Règle passeur du 27/11/2026 : rythme carrière, sans multiplicateurs de
-création ni de conversion, et jamais de cote « plancher » (100.50)."""
+création ni de conversion (passes clés : part plafonnée depuis le 23/12), et jamais de cote « plancher » (100.50)."""
 from app.pricing.team_xg import allocate_player, compute_player_shares
 
 
@@ -29,14 +29,24 @@ def test_les_passes_des_11_postes_egalent_le_budget():
     assert abs(total - budget) < 0.02
 
 
-def test_pas_de_multiplicateur_la_part_suit_le_rythme():
-    """Deux joueurs au même rythme, l'un gros créateur en passes clés :
-    même cote passeur (le xA n'est plus recompté)."""
-    joueurs = _onze(_j(11, "CM", 0.10, kp=4.0, ctr=3.0, ast=12))
-    shares = {s.player_id: s for s in compute_player_shares(joueurs, "X", 1.4)}
-    a10 = allocate_player(shares[10], 1.4, False, 0.98)
-    a11 = allocate_player(shares[11], 1.4, False, 0.98)
+def _cotes(createur):
+    shares = {s.player_id: s for s in compute_player_shares(_onze(createur), "X", 1.4)}
+    return [allocate_player(shares[i], 1.4, False, 0.98) for i in (10, 11)]
+
+
+def test_ni_centres_ni_passes_decisives_ne_multiplient_le_rythme():
+    """Au même rythme et mêmes passes clés, centres et conversion ne changent rien."""
+    a10, a11 = _cotes(_j(11, "CM", 0.10, kp=1.0, ctr=3.0, ast=12))
     assert a10.fair_odds_assist_supersub == a11.fair_odds_assist_supersub
+    assert a11.creation_multiplier == 1.0
+
+
+def test_les_passes_cles_ajoutent_une_part_plafonnee():
+    """Depuis le 23/12/2026 elles complètent le rythme (40 % au plus), sans le
+    multiplier : quatre fois plus de passes clés ne quadruple pas la part."""
+    a10, a11 = _cotes(_j(11, "CM", 0.10, kp=4.0))
+    ratio = a11.p_assist_supersub / a10.p_assist_supersub
+    assert 1.0 < ratio < 2.3
     assert a11.creation_multiplier == 1.0
 
 
@@ -49,7 +59,7 @@ def test_le_rythme_carriere_prime_sur_la_saison():
 
 
 def test_jamais_de_cote_plancher():
-    joueurs = _onze(_j(11, "CF_lone", 0.0001))
+    joueurs = _onze(_j(11, "CF_lone", 0.0001, kp=0.0))
     shares = {s.player_id: s for s in compute_player_shares(joueurs, "X", 1.4)}
     a = allocate_player(shares[11], 1.4, False, 0.98)
     assert a.fair_odds_assist_supersub == 0.0
