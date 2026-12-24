@@ -195,7 +195,9 @@ async def test_storage_ecrit_player_api_id():
         )
 
     assert loader.await_count == 1
-    params = captured[0].compile().params
+    upsert = next(s for s in captured if "player_odds_snapshots" in str(s.compile())
+                  and "ON CONFLICT" in str(s.compile()).upper())
+    params = upsert.compile().params
     by_name = {
         params[k]: params[k.replace("player_name", "player_api_id")]
         for k in params if k.startswith("player_name")
