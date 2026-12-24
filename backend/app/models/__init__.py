@@ -16,7 +16,7 @@ from app.models.model_pricing import ModelPricingSnapshot
 from app.models.odds_scrape_state import OddsScrapeState
 from app.models.player_career import PlayerCareerSeason
 from app.models.player_match_minutes import PlayerMatchMinutes
-from app.models.player_odds_snapshot import PlayerOddsSnapshot
+from app.models.player_odds_snapshot import PlayerOddsHistory, PlayerOddsSnapshot
 from app.models.player_tm_id import PlayerTmId
 from app.models.poll_state import OddsPortalPollState
 from app.models.recommendations import Recommendation
@@ -47,6 +47,7 @@ __all__ = [
     "OddsScrapeState",
     "PlayerCareerSeason",
     "PlayerMatchMinutes",
+    "PlayerOddsHistory",
     "PlayerOddsSnapshot",
     "PlayerSelectionSeasonStat",
     "PlayerTmId",

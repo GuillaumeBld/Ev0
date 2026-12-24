@@ -35,3 +35,25 @@ class PlayerOddsSnapshot(Base):
             name="uq_player_odds",
         ),
     )
+
+
+class PlayerOddsHistory(Base):
+    """Chaque changement de cote joueur, jamais écrasé ni purgé.
+
+    `player_odds_snapshots` ne garde que la dernière cote. Ici, une ligne est
+    écrite à la première cote vue puis à chaque fois qu'elle (ou sa variante)
+    change : c'est ce qui permet de mesurer la cote de clôture, le retard d'un
+    book sur l'autre et le mouvement après l'annonce des compos.
+    """
+
+    __tablename__ = "player_odds_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    fixture_id: Mapped[int] = mapped_column(ForeignKey("fixtures.id"), index=True)
+    bookmaker: Mapped[str] = mapped_column(String(30))
+    market_type: Mapped[str] = mapped_column(String(20))
+    player_name: Mapped[str] = mapped_column(String(200))
+    player_api_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    variant: Mapped[str] = mapped_column(String(10))
+    odds: Mapped[float] = mapped_column(Float)
+    seen_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True))

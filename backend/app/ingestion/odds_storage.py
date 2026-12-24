@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ingestion.scrape_result import AVEC_SUB, MatchScrapeResult, PlayerOdds
 from app.models.match_odds import MatchOddsSnapshot
-from app.models.player_odds_snapshot import PlayerOddsSnapshot
+from app.models.player_odds_snapshot import PlayerOddsHistory, PlayerOddsSnapshot
 from app.services.player_identity import SquadPlayer, load_fixture_squad, resolve_odds_player
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,33 @@ async def store_match_scrape_result(
 
     player_upserted = 0
     if player_rows:
+        # Historique : on compare à la cote en place AVANT de l'écraser, et on
+        # n'écrit que la première cote vue et chaque changement.
+        en_place = {
+            (m, n): (o, v)
+            for m, n, o, v in (await session.execute(
+                select(
+                    PlayerOddsSnapshot.market_type, PlayerOddsSnapshot.player_name,
+                    PlayerOddsSnapshot.odds, PlayerOddsSnapshot.variant,
+                ).where(
+                    PlayerOddsSnapshot.fixture_id == result.fixture_id,
+                    PlayerOddsSnapshot.bookmaker == result.bookmaker,
+                )
+            )).all()
+        }
+        historique = [
+            {
+                "fixture_id": r["fixture_id"], "bookmaker": r["bookmaker"],
+                "market_type": r["market_type"], "player_name": r["player_name"],
+                "player_api_id": r["player_api_id"], "variant": r["variant"],
+                "odds": r["odds"], "seen_utc": r["scraped_at"],
+            }
+            for r in player_rows
+            if en_place.get((r["market_type"], r["player_name"])) != (r["odds"], r["variant"])
+        ]
+        if historique:
+            await session.execute(pg_insert(PlayerOddsHistory).values(historique))
+
         insert_stmt = pg_insert(PlayerOddsSnapshot).values(player_rows)
         excluded = insert_stmt.excluded
         stmt2 = insert_stmt.on_conflict_do_update(

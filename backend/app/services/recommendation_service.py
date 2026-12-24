@@ -17,6 +17,7 @@ from app.alerts import alert_bg
 from app.ingestion.scrape_result import AVEC_SUB, SANS_SUB
 from app.models.match_odds import MatchOddsSnapshot
 from app.models.recommendations import MarketType
+from app.pricing.consensus_marche import observation_marche
 from app.pricing.goalscorer import (
     calculate_edge,
     ev_anytime,
@@ -74,6 +75,18 @@ def alert_unresolved_odds(
         "incidents",
     )
     return True
+
+
+def _noter_marche(rec, obs: dict | None) -> None:
+    """Remplace l'observation du marché d'une reco (nouveau dict : la colonne
+    JSON n'est réécrite que si l'objet change)."""
+    if obs is None:
+        return
+    explication = dict(rec.explanation or {})
+    if explication.get("marche") == obs:
+        return
+    explication["marche"] = obs
+    rec.explanation = explication
 
 
 def should_alert(alerted_odds: float | None, market_odds: float) -> bool:
@@ -697,6 +710,8 @@ async def process_scraped_fixtures(
         # Une cote non reliée (player_api_id vide) ne produit aucune reco.
         # Meilleure cote par joueur x marché x VARIANTE (avec sub / sans sub).
         best_odds_map: dict[tuple[int, str, str], dict] = {}
+        # Toutes les cotes de chaque book, même clé : observation du marché.
+        cotes_par_book: dict[tuple[int, str, str], dict[str, float]] = {}
         odds_total = 0
         odds_unresolved = 0
         unresolved_names: set[str] = set()
@@ -713,6 +728,7 @@ async def process_scraped_fixtures(
                     unresolved_names.add(o.player_name)
                 continue
             key = (o.player_api_id, o.market_type, o.variant)
+            cotes_par_book.setdefault(key, {})[o.bookmaker] = o.odds
             existing = best_odds_map.get(key)
             if existing is None or o.odds > existing["odds"]:
                 best_odds_map[key] = {
@@ -792,6 +808,12 @@ async def process_scraped_fixtures(
                 edge = calculate_edge(fair_odds, market_odds)
                 ev = round(ev_anytime(probability, market_odds), 4)
                 is_value = edge >= min_edge
+                # Observation seulement : ne change ni is_value ni l'edge.
+                obs_marche = observation_marche(
+                    bet_type, probability,
+                    cotes_par_book.get((player_api_id, bet_type, variant), {}),
+                    market_odds,
+                )
 
                 rec_key = (player_api_id, mkt_type, bet_type)
                 existing_rec = rec_by_pid.get(rec_key)
@@ -824,6 +846,7 @@ async def process_scraped_fixtures(
                                 "bet_type": bet_type,
                                 "market_type": mkt_type.value,
                                 "ev_anytime": ev,
+                                "marche": obs_marche,
                             },
                             generated_utc=now,
                             status="pending",
@@ -861,6 +884,7 @@ async def process_scraped_fixtures(
                         existing_rec.fair_odds = fair_odds
                         existing_rec.confidence = confidence
                         existing_rec.generated_utc = now
+                        _noter_marche(existing_rec, obs_marche)
                         stats["resurrected"] += 1
 
                         if _fires:
@@ -872,6 +896,9 @@ async def process_scraped_fixtures(
 
                     else:
                         existing_rec.player_id = alloc.player_id
+                        # Les autres books bougent même quand la meilleure
+                        # cote ne bouge pas : l'observation suit toujours.
+                        _noter_marche(existing_rec, obs_marche)
                         # pending or approved — update if odds/edge changed
                         if (
                             abs(market_odds - existing_rec.best_odds) > 0.001

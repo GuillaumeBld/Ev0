@@ -93,7 +93,9 @@ async def test_storage_ecrit_la_variante_et_la_cote_avec_sub_l_emporte():
     )
     await store_match_scrape_result(result, session, squad_cache={42: []})
 
-    params = captured[0].compile().params
+    upsert = next(s for s in captured if "ON CONFLICT" in str(s.compile()).upper()
+                  and "player_odds_snapshots" in str(s.compile()))
+    params = upsert.compile().params
     lignes = {
         (params[k], params[k.replace("player_name", "market_type")]): (
             params[k.replace("player_name", "odds")],
@@ -106,7 +108,7 @@ async def test_storage_ecrit_la_variante_et_la_cote_avec_sub_l_emporte():
         ("Rayan Cherki", "assist"): (2.45, "sans_sub"),
     }
     # La variante est réécrite à chaque passage (une ligne existante en change).
-    assert "variant = excluded.variant" in str(captured[0].compile())
+    assert "variant = excluded.variant" in str(upsert.compile())
 
 
 def test_pmu_garantie_coaching_big5_et_ligue_des_champions():
@@ -135,3 +137,77 @@ def test_pmu_garantie_coaching_big5_et_ligue_des_champions():
         ("Erling Haaland", "avec_sub"), ("Rayan Cherki", "avec_sub")]
     autre = _parse_betoffers(event, offres, "europa_league", t)
     assert {p.variant for p in autre.goalscorer + autre.assist} == {"sans_sub"}
+
+
+# ── Historique des cotes joueur ──────────────────────────────────────────────
+
+def _session_avec_cotes_en_place(en_place):
+    """Session factice : le SELECT des cotes en place renvoie `en_place`."""
+    captured: list = []
+    session = AsyncMock()
+
+    async def fake_execute(stmt):
+        captured.append(stmt)
+        res = MagicMock(rowcount=1)
+        res.all.return_value = en_place if "SELECT" in str(stmt).upper()[:10] else []
+        return res
+
+    session.execute = fake_execute
+    session.commit = AsyncMock()
+    return session, captured
+
+
+def _lignes_historique(captured):
+    hist = [s for s in captured if "player_odds_history" in str(s)]
+    assert len(hist) <= 1
+    if not hist:
+        return {}
+    params = hist[0].compile().params
+    return {
+        params[k]: (params[k.replace("player_name", "odds")], params[k.replace("player_name", "variant")])
+        for k in params if k.startswith("player_name")
+    }
+
+
+def _resultat(goalscorer):
+    return MatchScrapeResult(
+        fixture_id=42, home_team="PSG", away_team="Lyon", kickoff_utc=None,
+        league="ligue_1", bookmaker="betclic",
+        scraped_at=datetime(2026, 12, 24, 17, 0, tzinfo=timezone.utc),
+        goalscorer=goalscorer,
+    )
+
+
+@pytest.mark.asyncio
+async def test_historique_premiere_cote_vue():
+    session, captured = _session_avec_cotes_en_place([])
+    await store_match_scrape_result(
+        _resultat([PlayerOdds("Mbappé", 3.5, "avec_sub")]), session, squad_cache={42: []})
+    assert _lignes_historique(captured) == {"Mbappé": (3.5, "avec_sub")}
+
+
+@pytest.mark.asyncio
+async def test_historique_seulement_les_changements():
+    """Cote inchangée : rien. Cote ou variante changée : une ligne."""
+    session, captured = _session_avec_cotes_en_place([
+        ("goalscorer", "Mbappé", 3.5, "avec_sub"),
+        ("goalscorer", "Dembélé", 4.0, "avec_sub"),
+        ("goalscorer", "Barcola", 5.0, "sans_sub"),
+    ])
+    await store_match_scrape_result(_resultat([
+        PlayerOdds("Mbappé", 3.5, "avec_sub"),      # inchangée
+        PlayerOdds("Dembélé", 3.6, "avec_sub"),     # cote changée
+        PlayerOdds("Barcola", 5.0, "avec_sub"),     # variante changée
+    ]), session, squad_cache={42: []})
+    assert _lignes_historique(captured) == {
+        "Dembélé": (3.6, "avec_sub"),
+        "Barcola": (5.0, "avec_sub"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_historique_rien_si_aucune_cote_ne_bouge():
+    session, captured = _session_avec_cotes_en_place([("goalscorer", "Mbappé", 3.5, "avec_sub")])
+    await store_match_scrape_result(
+        _resultat([PlayerOdds("Mbappé", 3.5, "avec_sub")]), session, squad_cache={42: []})
+    assert _lignes_historique(captured) == {}
