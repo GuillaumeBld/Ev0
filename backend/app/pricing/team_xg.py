@@ -32,6 +32,7 @@ from app.pricing.assist import (
 from app.pricing.goalscorer import calculate_supersub_prob
 from app.pricing.penalties import PART_XG_PENALTY, SEUIL_TIREUR, parts_penalty, poser_penalties
 from app.pricing.postes_reels import PRIOR_XA_REEL, PRIOR_XG_REEL, poser_postes_reels
+from app.pricing.temps_jeu import poser_minutes_titulaire
 from app.services.competitions import (
     SELECTION_COMPETITION_IDS,
     WC2026_COMPETITION_API_ID,
@@ -779,7 +780,9 @@ def compute_player_shares(
             position=pos,
             npxg_share=goal_weight,
             xa_share=assist_weight,
-            expected_minutes=exp_mins,
+            # La cote sans sub suppose le joueur titulaire ; `exp_mins` (moyenne de
+            # tous ses matchs) ne sert plus qu'a la forme.
+            expected_minutes=p.get("minutes_titulaire") or exp_mins,
             matches_played=matches,
             npxg_per_90=p.get("npxg_per_90") or p.get("xg_per_90") or 0.0,
             xa_per_90=p.get("xa_per_90") or 0.0,
@@ -1901,8 +1904,10 @@ async def load_match_pricing(
     await poser_postes_reels(db, home_players_db, home_bzz_team_id)
     await poser_postes_reels(db, away_players_db, away_bzz_team_id)
     # Apres la carriere : le onze de la compo partage ces memes dicts, sauf en CDM.
-    await poser_penalties(db, _uniques(
-        home_players_db, away_players_db, home_players_for_lineup, away_players_for_lineup))
+    tous = _uniques(
+        home_players_db, away_players_db, home_players_for_lineup, away_players_for_lineup)
+    await poser_penalties(db, tous)
+    await poser_minutes_titulaire(db, tous)
 
     home_shares = compute_player_shares(home_players_db, home_team, lambda_team=home_match_xg)
     away_shares = compute_player_shares(away_players_db, away_team, lambda_team=away_match_xg)

@@ -52,6 +52,7 @@ from app.pricing.team_xg import (
     marquer_tireur,
     onze_probable,
 )
+from app.pricing.temps_jeu import poser_minutes_titulaire
 from app.services.competitions import is_international_fixture
 
 logger = logging.getLogger(__name__)
@@ -212,6 +213,7 @@ async def compute_beta_allocations(
     await poser_postes_reels(db, home_players_db, home_bzz_team_id)
     await poser_postes_reels(db, away_players_db, away_bzz_team_id)
     await poser_penalties(db, home_players_db + away_players_db)
+    await poser_minutes_titulaire(db, home_players_db + away_players_db)
 
     home_players_beta, home_ids_with_career = await _apply_blended_rhythm(db, home_players_db)
     away_players_beta, away_ids_with_career = await _apply_blended_rhythm(db, away_players_db)
