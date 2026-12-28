@@ -31,7 +31,7 @@ def minutes_titulaire(famille: str, total: float, matchs: int) -> float:
 
 
 async def poser_minutes_titulaire(db: AsyncSession, players: list[dict[str, Any]]) -> None:
-    """Pose `minutes_titulaire` sur chaque dict joueur.
+    """Pose `minutes_titulaire` et `minutes_saison` sur chaque dict joueur.
 
     Toute defaillance est avalee : le calcul retombe alors sur la moyenne de
     tous les matchs.
@@ -73,4 +73,6 @@ async def poser_minutes_titulaire(db: AsyncSession, players: list[dict[str, Any]
         return
     for p in players:
         total, matchs = debutes.get(p.get("player_id"), (0.0, 0))
+        # Temps de jeu de la saison en cours seulement : 0 si ses stats sont anciennes.
+        p["minutes_saison"] = (p.get("minutes_played") or 0) if p.get("stats_season") == saison else 0
         p["minutes_titulaire"] = minutes_titulaire(_famille(p.get("position")), total, matchs)
