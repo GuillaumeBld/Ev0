@@ -4,8 +4,8 @@
 #   SSH_PRIVATE_KEY   — contents of ~/.ssh/id_ed25519_new (the ed25519 key for root@VPS)
 #   VPS_HOST          — 213.130.144.204
 #
-# Optional secret (tests are skipped without it):
-#   DATABASE_URL      — postgres connection string if you want tests to run against a real DB
+# Les tests backend n'ont besoin d'aucun secret : bases SQLite en memoire et
+# sessions simulees. Ne jamais leur donner la base de production.
 
 name: CI / Deploy
 
@@ -64,9 +64,10 @@ jobs:
   test:
     name: Backend Tests
     runs-on: ubuntu-latest
-    # Tests require DB access — run with continue-on-error so a missing
-    # DATABASE_URL secret doesn't block the deploy.
-    continue-on-error: true
+    timeout-minutes: 10
+    env:
+      # Meme version que l'image de production (python:3.11-slim).
+      UV_PYTHON: "3.11"
 
     steps:
       - uses: actions/checkout@v4
@@ -85,17 +86,14 @@ jobs:
 
       - name: Run pytest
         working-directory: backend
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        # Skip entirely when no DATABASE_URL secret is configured
-        if: ${{ env.DATABASE_URL != '' }}
-        run: uv run pytest tests/ -x -q
+        run: uv run pytest tests/ -q
 
   # ── Deploy to VPS ─────────────────────────────────────────────────────────
   deploy:
     name: Deploy to VPS
     runs-on: ubuntu-latest
-    needs: lint
+    # Un test en echec bloque le deploiement.
+    needs: [lint, test]
 
     steps:
       # Sur une PR (ou tout ce qui n'est pas un push sur main), le job tourne
