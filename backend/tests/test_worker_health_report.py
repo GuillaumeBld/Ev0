@@ -65,3 +65,20 @@ def test_calendrier_tolere_un_petit_ecart():
 def test_calendrier_sans_match_bzzoiro_ne_sonne_pas():
     """Treve internationale : rien d'attendu, rien a signaler."""
     assert _health_red_flags(_row(bzz_a_venir_7j=0, fixtures_a_venir_7j=0), NOW) == []
+
+
+def test_un_book_muet_est_signale_meme_si_les_autres_marchent():
+    frais = NOW - timedelta(minutes=30)
+    flags = _health_red_flags(
+        _row(), NOW, {"betclic": NOW - timedelta(hours=25), "unibet": frais, "pmu": None},
+    )
+    assert flags == ["cotes Betclic", "cotes PMU"]
+    assert _health_red_flags(_row(), NOW, {"betclic": frais, "unibet": frais, "pmu": frais}) == []
+
+
+def test_tous_les_books_muets_un_seul_signalement():
+    vieux = NOW - timedelta(hours=30)
+    flags = _health_red_flags(
+        _row(last_player_odds=vieux), NOW, {"betclic": vieux, "unibet": vieux, "pmu": vieux},
+    )
+    assert flags == ["cotes joueurs"]

@@ -35,7 +35,7 @@ from typing import Any
 import httpx
 
 from app.ingestion.book_competitions import PMU_DOMESTIC, PMU_NO_COUNTRY
-from app.ingestion.scrape_result import AVEC_SUB, SANS_SUB, MatchScrapeResult, PlayerOdds
+from app.ingestion.scrape_result import AVEC_SUB, SANS_SUB, BookReport, MatchScrapeResult, PlayerOdds
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +268,7 @@ async def _fetch_events(
     client: httpx.AsyncClient,
     leagues: set[str],
     wanted_kickoffs: dict[str, list[datetime]] | None = None,
+    report: BookReport | None = None,
 ) -> list[tuple[dict[str, Any], str]]:
     """Retourne la liste des événements Kambi filtrés sur les leagues cibles.
 
@@ -288,6 +289,8 @@ async def _fetch_events(
         data = r.json()
     except Exception as exc:
         logger.error("PMU Kambi: erreur listView: %s", exc)
+        if report is not None:
+            report.failed_leagues.update(leagues)   # une seule liste pour tous
         return []
 
     result: list[tuple[dict[str, Any], str]] = []
@@ -310,7 +313,8 @@ async def _fetch_betoffers(
     client: httpx.AsyncClient,
     event_id: int,
     sem: asyncio.Semaphore,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
+    """Paris d'un match ; None si l'appel a échoué, [] si PMU n'en propose pas."""
     async with sem:
         try:
             r = await client.get(
@@ -321,12 +325,13 @@ async def _fetch_betoffers(
             return r.json().get("betOffers", [])
         except Exception as exc:
             logger.warning("PMU Kambi: erreur betoffers event %d: %s", event_id, exc)
-            return []
+            return None
 
 
 async def scrape_all_pmu(
     leagues: list[str],
     wanted_kickoffs: dict[str, list[datetime]] | None = None,
+    report: BookReport | None = None,
 ) -> list[MatchScrapeResult]:
     """Scrape les cotes PMU pour les leagues données.
 
@@ -336,7 +341,7 @@ async def scrape_all_pmu(
     scraped_at = datetime.now(UTC)
 
     async with httpx.AsyncClient(headers=_HEADERS, timeout=20) as client:
-        events = await _fetch_events(client, target, wanted_kickoffs)
+        events = await _fetch_events(client, target, wanted_kickoffs, report)
         if not events:
             logger.info("PMU: aucun événement trouvé pour les leagues %s", target)
             return []
@@ -352,6 +357,8 @@ async def scrape_all_pmu(
 
     results: list[MatchScrapeResult] = []
     for (ev, league), betoffers in zip(events, all_betoffers):
+        if betoffers is None and report is not None:
+            report.failed_matches.add((league, _parse_start(ev.get("start"))))
         if not betoffers:
             continue
         result = _parse_betoffers(ev, betoffers, league, scraped_at)

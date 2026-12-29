@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 # Variante d'un pari joueur. « avec sub » = le pari reste valable sur le
@@ -37,6 +37,25 @@ def prefer_avec_sub(odds: list[PlayerOdds]) -> list[PlayerOdds]:
         if cur is None or (cur.variant != AVEC_SUB and o.variant == AVEC_SUB):
             best[key] = o
     return list(best.values())
+
+
+@dataclass
+class BookReport:
+    """Ce qui a raté chez un book (Betclic, PMU) pendant un passage.
+
+    Un championnat sans match ou un match non proposé n'est PAS une panne et
+    n'apparaît pas ici : seules les lectures en erreur comptent.
+    """
+    failed_leagues: set[str] = field(default_factory=set)  # liste des matchs illisible
+    # Lecture d'un match en erreur : (championnat, coup d'envoi chez le book).
+    failed_matches: set[tuple[str, datetime | None]] = field(default_factory=set)
+
+    def missed(self, league: str, kickoff: datetime, window: timedelta) -> bool:
+        """Le match attendu a-t-il pu être raté à cause d'une panne ?"""
+        return league in self.failed_leagues or any(
+            lg == league and (ko is None or abs(ko - kickoff) <= window)
+            for lg, ko in self.failed_matches
+        )
 
 
 @dataclass

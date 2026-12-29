@@ -2708,8 +2708,16 @@ def _cert_red_flags(statuses: list[tuple[str, int | None]]) -> list[str]:
     ]
 
 
-def _health_red_flags(row: dict, now: datetime) -> list[str]:
-    """Indicateurs de santé au rouge. Liste vide = rien à signaler."""
+_HEALTH_BOOKS = {"betclic": "Betclic", "unibet": "Unibet", "pmu": "PMU"}
+
+
+def _health_red_flags(
+    row: dict, now: datetime, par_book: dict[str, datetime | None] | None = None,
+) -> list[str]:
+    """Indicateurs de santé au rouge. Liste vide = rien à signaler.
+
+    `par_book` : dernière cote joueur de chaque book. La date tous books
+    confondus reste fraîche tant qu'un seul fonctionne, et masque les autres."""
     stale = timedelta(hours=_HEALTH_STALE_H)
     flags: list[str] = []
 
@@ -2720,6 +2728,11 @@ def _health_red_flags(row: dict, now: datetime) -> list[str]:
         ts = row[key]
         if ts is None or (now - ts) > stale:
             flags.append(label)
+
+    if "cotes joueurs" not in flags:   # sinon tout est déjà au rouge
+        for book, ts in (par_book or {}).items():
+            if ts is None or (now - ts) > stale:
+                flags.append(f"cotes {_HEALTH_BOOKS.get(book, book)}")
 
     if row["backlog_settle"] > _HEALTH_BACKLOG_MAX:
         flags.append("backlog settlement")
@@ -2771,6 +2784,10 @@ async def job_daily_health_report() -> None:
                     JOIN fixtures f ON f.id = r.fixture_id
                     WHERE d.result IS NULL AND f.status = 'finished')          AS backlog_settle
             """), {"ligues": ligues_calendrier})).mappings().one()
+            vus = dict((await session.execute(text(
+                "SELECT bookmaker, max(scraped_at) FROM player_odds_snapshots GROUP BY bookmaker"
+            ))).all())
+        par_book = {book: vus.get(book) for book in _HEALTH_BOOKS}
 
         now = datetime.now(UTC)
 
@@ -2788,7 +2805,7 @@ async def job_daily_health_report() -> None:
         domains = [d.strip() for d in settings.cert_check_domains.split(",") if d.strip()]
         certs = await asyncio.to_thread(_cert_status, domains, now) if domains else []
 
-        red = _health_red_flags(row, now) + _cert_red_flags(certs)
+        red = _health_red_flags(row, now, par_book) + _cert_red_flags(certs)
         title = (
             f"🚨 <b>[Ev0] Santé — {', '.join(red)}</b>"
             if red
@@ -2798,9 +2815,11 @@ async def job_daily_health_report() -> None:
             f"\nCertificat {host} : " + ("illisible ⚠️" if days is None else f"{days} j")
             for host, days in certs
         )
+        books = ", ".join(f"{_HEALTH_BOOKS[b]} {age(ts)}" for b, ts in par_book.items())
         msg = (
             f"{title}\n\n"
             f"Cotes joueurs : {age(row['last_player_odds'])}\n"
+            f"Par book : {books}\n"
             f"Cotes matchs : {age(row['last_match_odds'])}\n"
             f"Outrights WC actifs : {row['wc_odds_actives']}\n"
             f"Pricing WC : {age(row['wc_pricing_at'])}\n"
