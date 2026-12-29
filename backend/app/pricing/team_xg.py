@@ -535,6 +535,9 @@ POIDS_BUTS_REELS: float = 0.15
 # Decote passeur des joueurs ayant peu joue cette saison (_decote_peu_joue).
 DECOTE_PEU_JOUE_MIN: float = 0.60
 DECOTE_PEU_JOUE_MATCHS: float = 2.0
+# Passes decisives reelles de la saison dans le rythme passeur (_melanger_passes_saison).
+POIDS_PASSES_SAISON: float = 0.30
+RAPPEL_PASSES_SAISON_MATCHS: float = 30.0
 # Poids de la forme (5 derniers matchs) dans le rythme buteur.
 POIDS_FORME_BUT: float = 0.10
 
@@ -612,6 +615,20 @@ def _decote_peu_joue(p: dict[str, Any]) -> float:
         return 1.0
     n90 = minutes / 90.0
     return (n90 + DECOTE_PEU_JOUE_MIN * DECOTE_PEU_JOUE_MATCHS) / (n90 + DECOTE_PEU_JOUE_MATCHS)
+
+
+def _melanger_passes_saison(taux: float, p: dict[str, Any]) -> float:
+    """Rythme passeur, complete par les passes decisives de la saison (29/12/2026).
+
+    Les joueurs qui ont donne nettement plus de passes que leur xA continuent
+    d'en donner plus que prevu. Leur rythme reel est ramene vers `taux` comme
+    30 matchs, puis compte pour POIDS_PASSES_SAISON.
+    """
+    n90 = (p.get("minutes_saison") or 0) / 90.0
+    if n90 <= 0 or p.get("assists_total") is None:
+        return taux
+    reel = (p["assists_total"] + RAPPEL_PASSES_SAISON_MATCHS * taux) / (n90 + RAPPEL_PASSES_SAISON_MATCHS)
+    return (1.0 - POIDS_PASSES_SAISON) * taux + POIDS_PASSES_SAISON * reel
 
 
 async def _enrichir_rythme_carriere(db: AsyncSession, players: list[dict[str, Any]]) -> None:
@@ -779,6 +796,7 @@ def compute_player_shares(
                 blended_xa, poids_xa = _ramener(
                     carriere_xa, p["assist_n90"], _prior_passe(p), RAPPEL_POSTE_PASSE_MATCHS)
         assist_weight = _melanger_passes_cles(blended_xa, p, mins) * _decote_peu_joue(p)
+        assist_weight = _melanger_passes_saison(assist_weight, p)
 
         entries.append((p, exp_mins, goal_weight, assist_weight, poids_xg, poids_xa))
 
