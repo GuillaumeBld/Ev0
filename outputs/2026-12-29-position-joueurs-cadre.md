@@ -39,6 +39,17 @@ Un titulaire occupe un autre rôle que son rôle habituel dans 28 % des cas. Une
 
 **Prévisibilité.** Corrélation avec l'écart du jour : 0,18 avec les 3 derniers matchs, 0,26 en ajoutant les coéquipiers alignés.
 
+## Valeur d'une compo avec disposition
+
+Si l'on connaît le rôle de chaque titulaire (8 rôles), et pas seulement la liste des onze. Gain en plus de l'échelle et, au but, de la position habituelle. Intervalles à 90 %.
+
+| Information | Buts | Passes décisives |
+|---|---|---|
+| Rôle du jour exact (estimation haute, vu après le match) | +0,0057 [+0,0011 ; +0,0106] | +0,0036 [+0,0009 ; +0,0064] |
+| Rôle du match suivant, à la place du rôle du jour (estimation prudente) | +0,0017 [+0,0005 ; +0,0030] | +0,0020 [+0,0007 ; +0,0032] |
+
+La seconde ligne écarte l'effet du match lui-même : les tirs du jour ne peuvent pas influencer la position du match suivant. Le bon réglage n'applique que 15 à 50 % de l'écart moyen entre deux rôles au but, 10 à 30 % à la passe. Une vraie disposition d'avant-match n'a pas été testée : il faut un historique de compos avec placement.
+
 ## Cadre du modèle Gamma
 
 Gamma = Beta, plus la position. Alpha et Beta restent inchangés.
