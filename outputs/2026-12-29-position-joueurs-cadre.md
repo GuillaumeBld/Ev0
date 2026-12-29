@@ -67,3 +67,21 @@ Gamma = Beta, plus la position. Alpha et Beta restent inchangés.
 - Une dizaine de pistes essayées sur la même période de jugement.
 - La position moyenne n'est pas une carte de chaleur : elle ne dit pas où un joueur touche le ballon. Aucune carte de chaleur parmi les données ingérées ; l'offre de Bzzoiro reste à vérifier.
 - « Prévu » est ramené au total réel de chaque équipe : seules les parts entre titulaires sont jugées.
+
+## Couplage Bzzoiro (qui joue) et FotMob (où) : vérification du 29/12/2026
+
+Lecture des pages publiques de FotMob, une par une. L'API de FotMob est interdite aux robots (`robots.txt`) et protégée : elle n'a pas été contournée. Les conditions d'utilisation restent à lire avant toute collecte régulière.
+
+- **Place exacte :** oui, code de poste et coordonnées pour chaque titulaire, plus la formation.
+- **Liaison des joueurs :** 593 titulaires sur 594 reliés dans 27 matchs, dont 558 par nom identique et 35 par rapprochement (21 nom et initiale, 14 un seul mot commun, à contrôler).
+- **Qualité des places :** corrélation avec la position moyenne Bzzoiro du même match de 0,82 en profondeur et 0,87 en largeur (515 joueurs). L'axe de largeur est inversé entre les deux sources.
+- **Matchs passés :** la page suit la prochaine confrontation. 27 matchs sur 60 tirés au hasard cette saison affichent encore leur compo ; les autres montrent déjà le match retour.
+- **Compos probables :** vues en Premier League et au Portugal, jusqu'à 27 h avant. Championship et Écosse : dernier onze aligné seulement. Aucun match assez proche pour juger la Ligue 1, la Liga, la Bundesliga, les Pays-Bas ou la Ligue 2. Serie A et Belgique non lues (redirection).
+- **Accord des onze probables :** 78 joueurs de champ communs sur 80 avec les compos saisies à la main (8 équipes), 36 titulaires sur 44 avec les probables Bzzoiro (4 équipes). Trop peu pour dire laquelle est la plus juste.
+
+## Heatmaps
+
+- Les données de heatmap FotMob passent par l'API interdite : non récupérées.
+- Substituts testés avec nos données (touches, centres, zones de tir, dispersion de position) : aucun gain sur les buts ; sur les passes, xA mieux prévus mais passes décisives moins bien ou sans gain.
+- Les pages publiques donnent les touches dans la surface adverse par joueur : meilleur substitut, à tester en premier.
+- TheStatsAPI documente des heatmaps par joueur avec clé d'accès : prix, couverture et droits non vérifiés.
