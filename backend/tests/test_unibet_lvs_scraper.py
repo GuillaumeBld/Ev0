@@ -236,9 +236,9 @@ class TestFetchEventIds:
 
     SAMPLE_NEXT_RESPONSE = {
         "items": {
-            "e1001": {"a": "PSG", "b": "Lyon", "start": "2612311930"},      # futur
+            "e1001": {"a": "PSG", "b": "Lyon", "start": "3512311930"},      # futur
             "e1002": {"a": "Monaco", "b": "Nice", "start": "2001011200"},   # passé (2020)
-            "e1003": {"a": "Lens", "b": "Lille", "start": "2612251500"},    # futur
+            "e1003": {"a": "Lens", "b": "Lille", "start": "3512251500"},    # futur
             "m9999": {"parent": "e1001", "markettypeId": 31},               # marché ignoré
         }
     }
