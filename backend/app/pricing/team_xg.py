@@ -532,6 +532,9 @@ RAPPEL_PASSES_CLES_MATCHS: float = 3.0
 PASSES_PAR_PASSE_CLE: float = 0.10
 # Part des vrais buts dans le rythme de la saison, le reste venant du xG.
 POIDS_BUTS_REELS: float = 0.15
+# Decote passeur des joueurs ayant peu joue cette saison (_decote_peu_joue).
+DECOTE_PEU_JOUE_MIN: float = 0.60
+DECOTE_PEU_JOUE_MATCHS: float = 2.0
 # Poids de la forme (5 derniers matchs) dans le rythme buteur.
 POIDS_FORME_BUT: float = 0.10
 
@@ -595,6 +598,20 @@ def _melanger_passes_cles(taux: float, p: dict[str, Any], minutes: float) -> flo
     n90 = minutes / 90.0
     poids = POIDS_PASSES_CLES * n90 / (n90 + RAPPEL_PASSES_CLES_MATCHS)
     return (1.0 - poids) * taux + poids * PASSES_PAR_PASSE_CLE * cles
+
+
+def _decote_peu_joue(p: dict[str, Any]) -> float:
+    """Decote passeur d'un joueur qui a peu joue cette saison (28/12/2026).
+
+    Le rythme passeur vient surtout de la carriere : sous 2 matchs pleins, les
+    xA obtenus ne font que 84 % des xA prevus. 0,60 sans aucun match, 0,80 a
+    2 matchs, 0,93 a 10. Le reste du onze recupere la difference.
+    """
+    minutes = p.get("minutes_saison")
+    if minutes is None:
+        return 1.0
+    n90 = minutes / 90.0
+    return (n90 + DECOTE_PEU_JOUE_MIN * DECOTE_PEU_JOUE_MATCHS) / (n90 + DECOTE_PEU_JOUE_MATCHS)
 
 
 async def _enrichir_rythme_carriere(db: AsyncSession, players: list[dict[str, Any]]) -> None:
@@ -761,7 +778,7 @@ def compute_player_shares(
             if p.get("assist_n90") is not None:
                 blended_xa, poids_xa = _ramener(
                     carriere_xa, p["assist_n90"], _prior_passe(p), RAPPEL_POSTE_PASSE_MATCHS)
-        assist_weight = _melanger_passes_cles(blended_xa, p, mins)
+        assist_weight = _melanger_passes_cles(blended_xa, p, mins) * _decote_peu_joue(p)
 
         entries.append((p, exp_mins, goal_weight, assist_weight, poids_xg, poids_xa))
 
