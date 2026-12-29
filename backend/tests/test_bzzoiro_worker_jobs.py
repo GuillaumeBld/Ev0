@@ -429,6 +429,9 @@ async def test_job_sync_squads_exception_persists_failed_run_and_triggers_guard(
     with patch("app.worker.async_session", return_value=session_ctx), patch(
         "app.worker.should_run_today", return_value="daily"
     ), patch(
+        # Sans ce patch, la resolution des clubs interroge vraiment Transfermarkt.
+        "app.worker._resolve_clubs_blocking"
+    ), patch(
         "app.worker._run_sync_squads_blocking", side_effect=boom
     ), patch(
         "app.worker.surface_failure", new_callable=AsyncMock
