@@ -211,3 +211,24 @@ async def test_apres_rollback_les_matchs_restent_lisibles():
         assert fixtures[0].home_team == "Paris Saint-Germain"
         assert fixtures[1].kickoff_utc is not None
     await engine.dispose()
+
+
+# ── Joueurs d'une autre affiche du même club ─────────────────────────────────
+
+@pytest.mark.parametrize("book", ["betclic", "pmu", "unibet"])
+@pytest.mark.parametrize("decalage", [timedelta(days=-5), None])
+async def test_l_autre_match_du_meme_club_n_est_jamais_colle(book, decalage):
+    """Cas réel (novembre 2026) : Tottenham – Fulham portait les joueurs de
+    Bournemouth, adversaire de Fulham un autre jour."""
+    fx = _fixture(1, home="Tottenham", away="Fulham")
+    autre = _resultat(fx, book)
+    autre.home_team, autre.away_team = "Fulham", "Bournemouth"
+    autre.kickoff_utc = None if decalage is None else fx.kickoff_utc + decalage
+    t = await _tick(OddsScheduler(), _session([fx]), **{book: AsyncMock(return_value=[autre])})
+    assert t.stored == []
+
+    # Le bon match, lui, passe toujours, même sans horaire.
+    bon = _resultat(fx, book)
+    bon.kickoff_utc = autre.kickoff_utc and fx.kickoff_utc
+    t = await _tick(OddsScheduler(), _session([fx]), **{book: AsyncMock(return_value=[bon])})
+    assert t.stored == [1]

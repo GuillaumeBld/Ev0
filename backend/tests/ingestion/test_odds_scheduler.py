@@ -402,12 +402,16 @@ class TestKickoffNarrowsCandidates:
     def test_two_hour_tolerance(self):
         cands, ko = self._two_lens_fixtures()
         assert [c[0] for c in _candidates_near_kickoff(cands, ko, _LDC + timedelta(hours=2))] == [1]
-        assert [c[0] for c in _candidates_near_kickoff(cands, ko, _LDC + timedelta(hours=3))] == [1, 2]
+        assert _candidates_near_kickoff(cands, ko, _LDC + timedelta(hours=3)) == []
 
-    def test_unknown_or_far_kickoff_keeps_every_candidate(self):
+    def test_unknown_kickoff_keeps_every_candidate(self):
         cands, ko = self._two_lens_fixtures()
         assert _candidates_near_kickoff(cands, ko, None) == cands
-        assert _candidates_near_kickoff(cands, ko, _LDC + timedelta(days=30)) == cands
+
+    def test_far_kickoff_leaves_no_candidate(self):
+        """Un match joue un autre jour n'est jamais un candidat de repli."""
+        cands, ko = self._two_lens_fixtures()
+        assert _candidates_near_kickoff(cands, ko, _LDC + timedelta(days=30)) == []
 
 
 def test_unibet_names_of_la_liga_newcomers():

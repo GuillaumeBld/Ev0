@@ -649,8 +649,14 @@ def _candidates_near_kickoff(
     et LDC). Sans la date, l'ancrage sur le seul club reconnu ('Lens' face a
     'Sporting Lisbon') designait plusieurs fixtures et etait abandonne comme
     ambigu : le 12/10/2026, six matchs de LDC n'avaient pas les cotes d'au
-    moins un bookmaker. Sans heure cote, ou si aucun candidat n'est proche,
-    on garde la liste entiere : la date affine, elle n'exclut jamais seule.
+    moins un bookmaker.
+
+    Aucun candidat proche = aucun candidat. Jusqu'au 24/11/2026 on gardait
+    alors la liste entiere : l'ancrage collait « Fulham - Bournemouth » sur
+    « Tottenham - Fulham », joue un autre jour, et 253 matchs ont recu les
+    joueurs et les cotes d'une autre affiche du meme club.
+    Sans heure cote, la liste reste entiere mais l'appelant n'accepte plus
+    qu'un rapprochement certain des deux equipes.
     """
     if book_kickoff is None:
         return candidates
@@ -665,7 +671,7 @@ def _candidates_near_kickoff(
             ko = ko.replace(tzinfo=UTC)
         if abs(ko - book_kickoff) <= _KICKOFF_TOLERANCE:
             near.append(c)
-    return near or candidates
+    return near
 
 
 def _match_result_to_fixture(
@@ -1253,6 +1259,14 @@ class OddsScheduler:
                 _candidates_near_kickoff(same_league, kickoff_by_fid, r.kickoff_utc),
                 canonical_alias_map, canonical_names_by_id,
             )
+            if r.kickoff_utc is None and reason in ("anchor", "fuzzy"):
+                # Sans horaire, un seul club reconnu ou des noms ressemblants
+                # peuvent designer une autre affiche : on ne devine pas.
+                logger.warning(
+                    "OddsScheduler: '%s' vs '%s' [%s] sans horaire, rapprochement %s refuse",
+                    r.home_team, r.away_team, r.bookmaker, reason,
+                )
+                continue
             if fixture_id and reason == "anchor":
                 logger.info(
                     "OddsScheduler: anchor match for '%s' vs '%s' -> fixture %s (ancre=%s)",
