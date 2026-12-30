@@ -1764,6 +1764,21 @@ async def job_sync_donnees_apres_match() -> None:
         logger.error("Echec de la resolution des compos : %s", exc, exc_info=True)
 
 
+async def job_sync_heatmaps() -> None:
+    """Toutes les 10 min : heatmaps Bzzoiro des matchs termines (aucun effet sur les cotes)."""
+    if not settings.bzzoiro_api_key:
+        return
+    from app.ingestion.bzzoiro.sync_heatmaps import sync_heatmaps
+
+    try:
+        async with async_session() as session, BzzoiroClient(
+            settings.bzzoiro_api_key
+        ) as client:
+            await sync_heatmaps(session, client)
+    except Exception as exc:
+        logger.error("Echec des heatmaps : %s", exc, exc_info=True)
+
+
 async def job_sync_bzzoiro_lineups() -> None:
     """Sync lineups from bzz_events JSONB into TeamLineup."""
     logger.info("job_sync_bzzoiro_lineups: start")
@@ -3163,6 +3178,16 @@ def create_scheduler() -> AsyncIOScheduler:
         IntervalTrigger(hours=1),
         id="sync_donnees_apres_match",
         name="Tirs, stats et compos Bzzoiro — matchs termines",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+
+    scheduler.add_job(
+        job_sync_heatmaps,
+        IntervalTrigger(minutes=10),
+        id="sync_heatmaps",
+        name="Heatmaps Bzzoiro — matchs termines",
         replace_existing=True,
         max_instances=1,
         coalesce=True,

@@ -3,6 +3,7 @@
 from app.models.autopilot import AutopilotDecision
 from app.models.bankroll import BankrollEntry
 from app.models.base import Base
+from app.models.bzz_heatmaps import BzzHeatmap, BzzHeatmapLecture  # noqa: F401
 from app.models.bzz_lineup_slots import BzzLineupSlot  # noqa: F401
 from app.models.canonical_teams import CanonicalTeam
 from app.models.career_import import CareerImportAttempt
@@ -35,6 +36,8 @@ __all__ = [
     "AutopilotDecision",
     "Base",
     "BankrollEntry",
+    "BzzHeatmap",
+    "BzzHeatmapLecture",
     "BzzLineupSlot",
     "CanonicalTeam",
     "CareerImportAttempt",
