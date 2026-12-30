@@ -24,7 +24,7 @@ from typing import Any
 import httpx
 
 from app.ingestion.book_competitions import BETCLIC_IDS
-from app.ingestion.scrape_result import AVEC_SUB, SANS_SUB, PlayerOdds, prefer_avec_sub
+from app.ingestion.scrape_result import AVEC_SUB, SANS_SUB, BookReport, PlayerOdds, prefer_avec_sub
 
 logger = logging.getLogger(__name__)
 
@@ -645,6 +645,7 @@ async def _fetch_competition_matches_grpc(
     competition_id: int,
     league: str,
     language: str = "fr",
+    report: BookReport | None = None,
 ) -> list[dict]:
     """Call GetMatchesByCompetitionWithNotifications and return upcoming match metadata.
 
@@ -678,6 +679,8 @@ async def _fetch_competition_matches_grpc(
             "BetclicGrpcScraper: competition fetch failed for comp_id=%d (%s): %s",
             competition_id, league, exc,
         )
+        if report is not None:
+            report.failed_leagues.add(league)
         return []
 
     if not raw:
@@ -696,6 +699,8 @@ async def _fetch_competition_matches_grpc(
             "BetclicGrpcScraper: unexpected competition proto structure for comp_id=%d",
             competition_id,
         )
+        if report is not None:
+            report.failed_leagues.add(league)
         return []
 
     now = datetime.now(_dt.UTC)
@@ -745,8 +750,9 @@ class BetclicGrpcScraper:
 
     BOOKMAKER = "betclic"
 
-    def __init__(self, client: httpx.AsyncClient) -> None:
+    def __init__(self, client: httpx.AsyncClient, report: BookReport | None = None) -> None:
         self._client = client
+        self._report = report
 
     async def fetch_competition_matches(self, league: str) -> list[dict]:
         """Return upcoming match metadata for a league via GetMatchesByCompetitionWithNotifications.
@@ -764,7 +770,9 @@ class BetclicGrpcScraper:
             logger.warning("BetclicGrpcScraper: unknown league %s", league)
             return []
 
-        results = await _fetch_competition_matches_grpc(self._client, competition_id, league)
+        results = await _fetch_competition_matches_grpc(
+            self._client, competition_id, league, report=self._report,
+        )
         logger.info(
             "BetclicGrpcScraper %s: %d upcoming matches found", league, len(results)
         )
@@ -922,6 +930,9 @@ class BetclicGrpcScraper:
                             mx["home_team"], mx["away_team"], league,
                         )
                     results.append(result)
+            elif self._report is not None:
+                # None = appel en erreur ou réponse vide pour un match listé.
+                self._report.failed_matches.add((league, mx.get("kickoff_utc")))
             if i < len(matches) - 1:
                 await asyncio.sleep(_MATCH_SLEEP)
 
@@ -941,6 +952,7 @@ class BetclicGrpcScraper:
 async def scrape_betclic_leagues(
     leagues: list[str] | None = None,
     wanted_kickoffs: dict[str, list[datetime]] | None = None,
+    report: BookReport | None = None,
 ) -> list:
     """Scrape all odds from Betclic via gRPC-web for the given leagues.
 
@@ -953,7 +965,7 @@ async def scrape_betclic_leagues(
         leagues = list(BETCLIC_COMPETITION_IDS.keys())
 
     async with httpx.AsyncClient(headers=_GRPC_HEADERS, follow_redirects=True) as grpc_client:
-        scraper = BetclicGrpcScraper(grpc_client)
+        scraper = BetclicGrpcScraper(grpc_client, report)
 
         all_results: list[MatchScrapeResult] = []
         for i, league in enumerate(leagues):
@@ -963,6 +975,8 @@ async def scrape_betclic_leagues(
                 )
                 all_results.extend(results)
             except Exception as exc:
+                if report is not None:
+                    report.failed_leagues.add(league)
                 logger.error(
                     "BetclicGrpcScraper: league %s failed: %s", league, exc,
                     exc_info=True,

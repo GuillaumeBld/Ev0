@@ -802,6 +802,16 @@ _MAX_FAR_FIXTURES_PER_TICK = 30
 _UNIBET_RETRY = timedelta(minutes=5)
 # Nombre de passages ratés d'affilée sur un championnat avant d'alerter.
 _UNIBET_ALERT_AFTER = 3
+# Betclic et PMU : mêmes règles qu'Unibet, reprise 5 min après une panne et
+# alerte après 3 passages ratés d'affilée sur un championnat.
+_BOOK_RETRY = timedelta(minutes=5)
+_BOOK_ALERT_AFTER = 3
+# Fenêtre de coup d'envoi des scrapers : un match lu en erreur chez le book à
+# moins d'1 h du nôtre est peut-être le nôtre.
+_BOOK_KICKOFF_WINDOW = timedelta(hours=1)
+# Au plus une alerte par book (ou par type de panne) dans ce délai : quand un
+# book bloque le serveur, ses championnats tombent l'un après l'autre.
+_ALERT_COOLDOWN = timedelta(hours=1)
 # Un match relu par identifiant doit démarrer à peu près quand on l'attend ;
 # au-delà, l'identifiant ne désigne plus ce match et l'accrochage est défait.
 _UNIBET_ANCHOR_MAX_DRIFT = timedelta(hours=36)
@@ -817,6 +827,77 @@ class OddsScheduler:
         self._unibet_retry: dict[int, datetime] = {}
         # championnat -> passages ratés d'affilée (liste refusée).
         self._unibet_fail_streak: dict[str, int] = {}
+        # Betclic / PMU : book -> fixture_id -> heure de reprise.
+        self._book_retry: dict[str, dict[int, datetime]] = {"betclic": {}, "pmu": {}}
+        # (book, championnat) -> passages ratés d'affilée, et pannes déjà signalées.
+        self._book_fail_streak: dict[tuple[str, str], int] = {}
+        self._book_alerted: set[tuple[str, str]] = set()
+        self._last_alert: dict[str, datetime] = {}
+
+    def _alert_allowed(self, kind: str, now: datetime) -> bool:
+        """Au plus une alerte de ce type par `_ALERT_COOLDOWN`."""
+        last = self._last_alert.get(kind)
+        if last is not None and now - last < _ALERT_COOLDOWN:
+            return False
+        self._last_alert[kind] = now
+        return True
+
+    def _book_follow_up(
+        self,
+        book: str,
+        targets: Sequence,
+        league_by_fid: dict[int, str],
+        report,
+        fids_ok: set[int],
+        store_failed: set[int],
+        now: datetime,
+    ) -> None:
+        """Betclic / PMU après un passage : programme les reprises et alerte
+        si un championnat reste illisible. Un match que le book ne propose pas
+        n'est pas une panne et n'est pas redemandé."""
+        from app.alerts import alert_bg
+
+        retry = self._book_retry[book]
+        asked: set[str] = set()
+        leagues_ok: set[str] = set()
+        for f in targets:
+            league = league_by_fid.get(f.id)
+            if league is None:
+                continue
+            asked.add(league)
+            if f.id in fids_ok:
+                leagues_ok.add(league)
+                retry.pop(f.id, None)
+            elif f.id in store_failed or report.missed(
+                league, f.kickoff_utc, _BOOK_KICKOFF_WINDOW
+            ):
+                retry[f.id] = now + _BOOK_RETRY
+            else:
+                retry.pop(f.id, None)
+
+        en_erreur = report.failed_leagues | {lg for lg, _ in report.failed_matches}
+        for league in asked:
+            key = (book, league)
+            if league in en_erreur and league not in leagues_ok:
+                self._book_fail_streak[key] = self._book_fail_streak.get(key, 0) + 1
+            else:
+                self._book_fail_streak.pop(key, None)
+                self._book_alerted.discard(key)
+
+        a_signaler = sorted(
+            lg for (b, lg), n in self._book_fail_streak.items()
+            if b == book and n >= _BOOK_ALERT_AFTER and (b, lg) not in self._book_alerted
+        )
+        if a_signaler and self._alert_allowed(book, now):
+            self._book_alerted.update((book, lg) for lg in a_signaler)
+            nom = {"betclic": "Betclic", "pmu": "PMU"}[book]
+            alert_bg(
+                f"⚠️ {nom} illisible depuis au moins {_BOOK_ALERT_AFTER} passages d'affilée "
+                f"sur {len(a_signaler)} championnat(s) : "
+                f"{', '.join(a_signaler[:8])}{'…' if len(a_signaler) > 8 else ''}. "
+                f"Leurs matchs n'ont plus de cotes {nom} fraîches.",
+                "incidents",
+            )
 
     def _unibet_follow_up(
         self,
@@ -826,6 +907,7 @@ class OddsScheduler:
         report,
         fids_ok: set[int],
         now: datetime,
+        store_failed: set[int] = frozenset(),
     ) -> None:
         """Après un passage : programme les reprises Unibet, défait les
         accrochages morts, alerte si un championnat reste refusé.
@@ -851,7 +933,7 @@ class OddsScheduler:
                 failed = event_id in report.failed_events
             else:
                 failed = league in report.failed_leagues
-            if failed and f.id not in fids_ok:
+            if (failed or f.id in store_failed) and f.id not in fids_ok:
                 self._unibet_retry[f.id] = now + _UNIBET_RETRY
             else:
                 self._unibet_retry.pop(f.id, None)
@@ -889,6 +971,7 @@ class OddsScheduler:
         from app.ingestion.unibet_lvs_scraper import UnibetReport, scrape_all_unibet
         from app.models.canonical_teams import CanonicalTeam
         from app.models.fixtures import Fixture
+        from app.ingestion.scrape_result import BookReport
         from app.models.odds_scrape_state import OddsScrapeState
         from app.services.player_identity import SquadPlayer
 
@@ -963,44 +1046,63 @@ class OddsScheduler:
             and f.kickoff_utc - now > _STOP_BEFORE_KO
         ]
 
-        if not due and not unibet_retry:
+        # Reprises Betclic / PMU : même principe, chaque book séparément.
+        book_retry: dict[str, list] = {}
+        for book, echeances in self._book_retry.items():
+            for fid in [fid for fid in echeances if fid not in live_ids]:
+                del echeances[fid]
+            book_retry[book] = [
+                f for f in fixtures
+                if f.id not in due_ids
+                and f.id in echeances and echeances[f.id] <= now
+                and f.kickoff_utc - now > _STOP_BEFORE_KO
+            ]
+
+        if not due and not unibet_retry and not any(book_retry.values()):
             logger.debug("OddsScheduler.tick: 0 fixtures due")
             return 0, []
 
         logger.info(
-            "OddsScheduler.tick: %d fixtures due for scraping, %d reprise(s) Unibet",
-            len(due), len(unibet_retry),
+            "OddsScheduler.tick: %d fixtures due for scraping, "
+            "reprises : %d Unibet, %d Betclic, %d PMU",
+            len(due), len(unibet_retry), len(book_retry["betclic"]), len(book_retry["pmu"]),
         )
 
         # Collect leagues needed + per-team match candidates for due fixtures.
         # A single candidate list drives the unified per-team matcher below —
         # each tuple carries both the normalized names AND the canonical ids so
         # a side can match by strict / canonical / fuzzy independently.
-        leagues_needed: set[str] = set()
-        # Horaires des matchs à rafraîchir, par championnat : Betclic et PMU ne
-        # lisent que ces matchs-là, pas tout le championnat.
-        due_kickoffs: dict[str, list[datetime]] = {}
+        # Horaires des matchs à lire, par book et par championnat : Betclic et
+        # PMU ne lisent que ces matchs-là, pas tout le championnat.
+        book_kickoffs: dict[str, dict[str, list[datetime]]] = {"betclic": {}, "pmu": {}}
         match_candidates: list[tuple[int, str, int | None, str, int | None]] = []
         unibet_targets = [*due, *unibet_retry]
-        fixture_by_id = {f.id: f for f in unibet_targets}
-        kickoff_by_fid = {f.id: f.kickoff_utc for f in unibet_targets}
+        unibet_target_ids = {f.id for f in unibet_targets}
+        book_targets = {book: [*due, *reprises] for book, reprises in book_retry.items()}
+        book_target_ids = {book: {f.id for f in fs} for book, fs in book_targets.items()}
+        # Tous les matchs lus ce passage, quel que soit le book.
+        fixture_by_id = {
+            f.id: f for f in [*unibet_targets, *book_retry["betclic"], *book_retry["pmu"]]
+        }
+        kickoff_by_fid = {fid: f.kickoff_utc for fid, f in fixture_by_id.items()}
         # Unibet : matchs déjà accrochés (relus par identifiant) / championnats
         # où chercher ceux qui ne le sont pas encore.
         unibet_known: dict[int, tuple[int, str]] = {}
         unibet_kickoffs: dict[str, list[datetime]] = {}
         league_by_fid: dict[int, str] = {}
-        for f in unibet_targets:
+        for f in fixture_by_id.values():
             league = _league_key(f.league)
             if league:
                 league_by_fid[f.id] = league
-                event_id = getattr(f, "unibet_event_id", None)
-                if event_id is not None:
-                    unibet_known[event_id] = (f.id, league)
-                else:
-                    unibet_kickoffs.setdefault(league, []).append(f.kickoff_utc)
-                if f.id in due_ids:
-                    leagues_needed.add(league)
-                    due_kickoffs.setdefault(league, []).append(f.kickoff_utc)
+                if f.id in unibet_target_ids:
+                    event_id = getattr(f, "unibet_event_id", None)
+                    if event_id is not None:
+                        unibet_known[event_id] = (f.id, league)
+                    else:
+                        unibet_kickoffs.setdefault(league, []).append(f.kickoff_utc)
+                for book, ids in book_target_ids.items():
+                    if f.id in ids:
+                        book_kickoffs[book].setdefault(league, []).append(f.kickoff_utc)
             match_candidates.append(
                 (
                     f.id,
@@ -1018,6 +1120,7 @@ class OddsScheduler:
         # pouvoir tourner meme quand betclic/unibet/pmu n'ont rien a scraper.
         all_results = []
         unibet_report = UnibetReport()
+        book_reports = {"betclic": BookReport(), "pmu": BookReport()}
         # Identifiants Unibet déjà posés sur un match, quel qu'il soit : un
         # identifiant ne sert jamais deux fois (contrainte unique en base), et
         # un match déjà accroché n'est pas relu une seconde fois par la liste.
@@ -1029,7 +1132,7 @@ class OddsScheduler:
                 )).scalars().all()
                 if isinstance(e, int)
             }
-        if not leagues_needed and not unibet_known and not unibet_kickoffs:
+        if not any(book_kickoffs.values()) and not unibet_known and not unibet_kickoffs:
             logger.warning("OddsScheduler.tick: no recognized leagues in due fixtures")
         else:
             # Canonical-team indexes for the per-team matcher. Small table —
@@ -1042,19 +1145,24 @@ class OddsScheduler:
             async def _none() -> list:
                 return []
 
-            # Betclic et PMU : seulement pour les matchs normalement à
-            # rafraîchir. Unibet : ceux-là plus ses reprises.
-            regular = bool(leagues_needed)
+            # Chaque book : les matchs normalement à rafraîchir plus SES
+            # propres reprises. Un book sans rien à lire n'est pas appelé, et
+            # Unibet non plus lors d'une reprise Betclic ou PMU seule.
+            betclic_kos, pmu_kos = book_kickoffs["betclic"], book_kickoffs["pmu"]
             betclic_results, unibet_results, pmu_results = await asyncio.gather(
-                scrape_betclic_leagues(list(leagues_needed), due_kickoffs) if regular else _none(),
+                scrape_betclic_leagues(
+                    list(betclic_kos), betclic_kos, report=book_reports["betclic"],
+                ) if betclic_kos else _none(),
                 scrape_all_unibet(
                     list(unibet_kickoffs),
                     known_events=unibet_known,
                     wanted_kickoffs=unibet_kickoffs,
                     report=unibet_report,
                     skip_event_ids=taken_event_ids,
-                ),
-                scrape_all_pmu(list(leagues_needed), due_kickoffs) if regular else _none(),
+                ) if unibet_known or unibet_kickoffs else _none(),
+                scrape_all_pmu(
+                    list(pmu_kos), pmu_kos, report=book_reports["pmu"],
+                ) if pmu_kos else _none(),
                 return_exceptions=True,
             )
 
@@ -1062,6 +1170,7 @@ class OddsScheduler:
                 logger.error(
                     "OddsScheduler: betclic scrape failed: %s", betclic_results, exc_info=betclic_results
                 )
+                book_reports["betclic"].failed_leagues.update(betclic_kos)
             else:
                 all_results.extend(betclic_results)
             if isinstance(unibet_results, BaseException):
@@ -1076,13 +1185,41 @@ class OddsScheduler:
                 logger.error(
                     "OddsScheduler: pmu scrape failed: %s", pmu_results, exc_info=pmu_results
                 )
+                book_reports["pmu"].failed_leagues.update(pmu_kos)
             else:
                 all_results.extend(pmu_results)
 
         # Match scraped results to fixture_ids and store
         scraped = 0
         stored_fixture_ids: set[int] = set()
-        unibet_fids_ok: set[int] = set()
+        fids_ok: dict[str, set[int]] = {"betclic": set(), "unibet": set(), "pmu": set()}
+        store_failed: dict[str, set[int]] = {}
+        all_target_ids = list(fixture_by_id)
+
+        async def _store(r) -> bool:
+            """Enregistre un résultat. Un échec n'emporte que ce résultat :
+            sans cela, les suivants étaient perdus, aucun match n'était marqué
+            lu, et le même échec revenait à chaque passage."""
+            fid, book = r.fixture_id, r.bookmaker
+            try:
+                await store_match_scrape_result(r, session, squad_cache=squad_cache)
+            except Exception as exc:
+                logger.error(
+                    "OddsScheduler: enregistrement %s échoué pour le fixture %s: %s",
+                    book, fid, exc, exc_info=exc,
+                )
+                store_failed.setdefault(book, set()).add(fid)
+                await session.rollback()
+                # Le rollback périme les matchs chargés ; les relire d'un coup,
+                # car un attribut périmé ne se recharge pas seul en asynchrone.
+                (await session.execute(
+                    select(Fixture).where(Fixture.id.in_(all_target_ids))
+                )).scalars().all()
+                return False
+            stored_fixture_ids.add(fid)
+            fids_ok.setdefault(book, set()).add(fid)
+            return True
+
         anchored_fids = {fid for fid, _ in unibet_known.values()}
         for r in all_results:
             # Unibet, match déjà accroché : le résultat porte son fixture_id,
@@ -1099,10 +1236,7 @@ class OddsScheduler:
                     unibet_report.gone_events.add(r.book_event_id)
                     continue
                 r.fixture_id = fid
-                await store_match_scrape_result(r, session, squad_cache=squad_cache)
-                stored_fixture_ids.add(fid)
-                unibet_fids_ok.add(fid)
-                scraped += 1
+                scraped += await _store(r)
                 continue
             # Unified per-team matcher: identity / token-containment / anchor /
             # fuzzy, each side graded, both sides required (except anchoring),
@@ -1145,7 +1279,6 @@ class OddsScheduler:
                 continue
             r.fixture_id = fixture_id
             if r.bookmaker == "unibet":
-                unibet_fids_ok.add(fixture_id)
                 # Premier rapprochement réussi : on retient l'identifiant
                 # Unibet du match pour le relire directement ensuite.
                 fx = fixture_by_id.get(fixture_id)
@@ -1161,13 +1294,17 @@ class OddsScheduler:
                     fx.unibet_event_id = r.book_event_id
                     anchored_fids.add(fixture_id)
                     taken_event_ids.add(r.book_event_id)
-            await store_match_scrape_result(r, session, squad_cache=squad_cache)
-            stored_fixture_ids.add(fixture_id)
-            scraped += 1
+            scraped += await _store(r)
 
         self._unibet_follow_up(
-            unibet_targets, league_by_fid, unibet_known, unibet_report, unibet_fids_ok, now,
+            unibet_targets, league_by_fid, unibet_known, unibet_report, fids_ok["unibet"], now,
+            store_failed=store_failed.get("unibet", set()),
         )
+        for book, cibles in book_targets.items():
+            self._book_follow_up(
+                book, cibles, league_by_fid, book_reports[book],
+                fids_ok[book], store_failed.get(book, set()), now,
+            )
 
         # PS3838 — source unique du xG d'equipe. Les resultats portent deja le
         # bon fixture_id (ancrage par identifiant) : ils NE PASSENT PAS par le
@@ -1182,24 +1319,23 @@ class OddsScheduler:
             ps_results = []
 
         for r in ps_results:
-            await store_match_scrape_result(r, session, squad_cache=squad_cache)
-            stored_fixture_ids.add(r.fixture_id)
-            scraped += 1
+            scraped += await _store(r)
+
+        if store_failed and self._alert_allowed("enregistrement", now):
+            from app.alerts import alert_bg
+
+            detail = ", ".join(f"{b} ({len(ids)})" for b, ids in sorted(store_failed.items()))
+            alert_bg(
+                f"⚠️ Cotes lues mais non enregistrées ce passage : {detail}. "
+                "Les autres matchs sont passés ; détail dans les logs du worker.",
+                "incidents",
+            )
 
         # Update odds_scrape_state for all due fixtures
         for f in due:
-            betclic_ok = any(
-                r.fixture_id == f.id and r.bookmaker == "betclic"
-                for r in all_results
-            )
-            unibet_ok = any(
-                r.fixture_id == f.id and r.bookmaker == "unibet"
-                for r in all_results
-            )
-            pmu_ok = any(
-                r.fixture_id == f.id and r.bookmaker == "pmu"
-                for r in all_results
-            )
+            betclic_ok = f.id in fids_ok["betclic"]
+            unibet_ok = f.id in fids_ok["unibet"]
+            pmu_ok = f.id in fids_ok["pmu"]
             interval = scrape_interval_seconds(f.kickoff_utc)
             stmt = (
                 pg_insert(OddsScrapeState)
