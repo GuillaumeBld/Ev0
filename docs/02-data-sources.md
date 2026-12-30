@@ -18,6 +18,12 @@ Source principale pour toutes les statistiques joueurs et fixtures. Clé : `BZZO
 
 ---
 
+### Heatmaps (zones de touches par joueur)
+
+`/api/v2/events/{id}/heatmaps/`, matchs termines, depuis la mi-novembre 2026 seulement.
+Job `sync_heatmaps` (10 min) → `bzz_heatmaps` ; suivi des lectures dans `bzz_heatmap_lectures`.
+Mesure seulement, pour le modele Gamma : aucune cote ne s'en sert.
+
 ## Cotes bookmakers
 
 ### OddsPortal (scraping HTML)
