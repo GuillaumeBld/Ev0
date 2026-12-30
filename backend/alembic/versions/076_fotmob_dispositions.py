@@ -1,7 +1,7 @@
 """Dispositions FotMob : fotmob_matches, fotmob_lineups, fotmob_players.
 
-Revision ID: 075
-Revises: 074
+Revision ID: 076
+Revises: 075
 Create Date: 2026-12-30
 """
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision: str = "075"
-down_revision: str | None = "074"
+revision: str = "076"
+down_revision: str | None = "075"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
