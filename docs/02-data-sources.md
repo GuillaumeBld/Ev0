@@ -41,6 +41,21 @@ Bzzoiro fournit aussi des xG live en cours de match via ses cotes. Activé quand
 
 ---
 
+## Dispositions (où joue chaque titulaire) — FotMob
+
+Bzzoiro dit qui joue, FotMob dit où. Mesure seulement : rien n'entre dans les cotes.
+
+- Code : `app/ingestion/fotmob/`, job `collecte_fotmob` (toutes les 10 min), 13 championnats.
+- Compos probables dès 48 h avant le match, puis officielles ; chaque version est gardée
+  (`fotmob_lineups`). Cinq matchs passés par passage, tant que leur page montre encore la compo.
+- Pages HTML publiques uniquement. Les adresses `/api/` sont interdites par robots.txt et
+  protégées : ne pas les appeler, ne pas contourner.
+- Un joueur non reconnu garde `player_api_id` vide. Moins de 7 reconnus sur 11 : compo écartée.
+- Contrôle : `GET /api/v1/dispositions/etat` et `GET /api/v1/dispositions/{fixture_id}`.
+- Arrêt : `FOTMOB_ENABLED=false`.
+- À vérifier en production : FotMob a déjà répondu 403 depuis le VPS (voir Sofascore plus bas).
+  Dans ce cas la collecte se met en pause 6 h et le signale par une erreur dans les logs.
+
 ## WC2026 — Sources spécifiques
 
 ### Bzzoiro (scores et stats)

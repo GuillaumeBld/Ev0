@@ -1692,6 +1692,23 @@ async def job_sync_compos_avant_match() -> None:
         logger.error("Echec du suivi des compos : %s", exc, exc_info=True)
 
 
+async def job_collecte_fotmob() -> None:
+    """Toutes les 10 min : dispositions FotMob (ou joue chaque titulaire)."""
+    if not settings.fotmob_enabled:
+        return
+    import httpx
+
+    from app.ingestion.fotmob.collecte import collecter
+
+    try:
+        async with async_session() as session, httpx.AsyncClient(timeout=30) as client:
+            bilan = await collecter(session, client)
+        if bilan.pages:
+            logger.info("job_collecte_fotmob: %s", bilan)
+    except Exception as exc:
+        logger.error("Echec de la collecte FotMob : %s", exc, exc_info=True)
+
+
 async def job_sync_donnees_apres_match() -> None:
     """Toutes les heures : tirs, statistiques et compos des matchs termines.
 
@@ -3124,6 +3141,17 @@ def create_scheduler() -> AsyncIOScheduler:
         IntervalTrigger(minutes=5),
         id="sync_compos_avant_match",
         name="Compos Bzzoiro — matchs a venir",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+
+    # Dispositions FotMob. Mesure seulement : rien n'entre dans les cotes.
+    scheduler.add_job(
+        job_collecte_fotmob,
+        IntervalTrigger(minutes=10),
+        id="collecte_fotmob",
+        name="Dispositions FotMob",
         replace_existing=True,
         max_instances=1,
         coalesce=True,

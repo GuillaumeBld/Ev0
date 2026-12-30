@@ -18,6 +18,7 @@ from app.api import (
     bankroll,
     canonical_teams_api,
     config as config_api,
+    dispositions,
     fixtures,
     health,
     history,
@@ -89,6 +90,7 @@ app.include_router(bankroll.router, prefix="/api/v1", tags=["bankroll"])
 app.include_router(settings_api.router, prefix="/api/v1", tags=["settings"])
 app.include_router(autopilot.router, prefix="/api/v1", tags=["autopilot"])
 app.include_router(lineups_api.router, prefix="/api/v1", tags=["lineups"])
+app.include_router(dispositions.router, prefix="/api/v1", tags=["dispositions"])
 app.include_router(sanctuary.router, prefix="/api/v1", tags=["sanctuary"])
 app.include_router(pen_takers.router, prefix="/api/v1", tags=["pen-takers"])
 app.include_router(wc2026_api.router, prefix="/api/v1", tags=["wc2026"])

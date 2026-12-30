@@ -66,6 +66,9 @@ class Settings(BaseSettings):  # type: ignore[misc]
     # `DEFAULT_BATCH_LIMIT` (app.ingestion.career_import).
     career_batch_limit: int = 120
 
+    # Collecte des dispositions FotMob (app.ingestion.fotmob). False = arret.
+    fotmob_enabled: bool = True
+
     @property
     def cors_origins(self) -> list[str]:
         """Parse CORS origins from comma-separated string or wildcard."""

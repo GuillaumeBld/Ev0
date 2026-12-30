@@ -8,6 +8,7 @@ from app.models.canonical_teams import CanonicalTeam
 from app.models.career_import import CareerImportAttempt
 from app.models.data_coverage import DataCoverageRun
 from app.models.fixtures import Fixture
+from app.models.fotmob import FotmobLineup, FotmobMatch, FotmobPlayer
 from app.models.leagues import League
 from app.models.lineups import TeamLineup, TeamLineupPlayer  # noqa: F401
 from app.models.match_events import MatchEvent
@@ -39,6 +40,9 @@ __all__ = [
     "CareerImportAttempt",
     "DataCoverageRun",
     "Fixture",
+    "FotmobLineup",
+    "FotmobMatch",
+    "FotmobPlayer",
     "League",
     "MatchEvent",
     "MatchOddsSnapshot",

@@ -91,6 +91,7 @@ services:
       WHATSAPP_RECOS_PHONE: ${WHATSAPP_RECOS_PHONE:-}
       WHATSAPP_RECOS_APIKEY: ${WHATSAPP_RECOS_APIKEY:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      FOTMOB_ENABLED: ${FOTMOB_ENABLED:-true}
     depends_on:
       - db
       - redis
